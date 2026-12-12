@@ -74,6 +74,7 @@ windows-numerics = "0.3"
 windows-registry.workspace = true
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
+gpui_renderer_d3d11 = { workspace = true, features = ["test-support"] }
 # For a UI Automation client in tests, which sees what a screen reader sees.
 windows = { workspace = true, features = ["Win32_UI_Accessibility"] }
 
