@@ -14,7 +14,7 @@ use anyhow::{Context as _, Result, anyhow};
 use futures::channel::oneshot::Receiver;
 use gpui_util::{ResultExt, get_powershell, new_std_command};
 use itertools::Itertools;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use smallvec::SmallVec;
 use windows::{
     UI::ViewManagement::UISettings,
@@ -187,6 +187,7 @@ impl WindowsPlatform {
             headless || cfg!(feature = "d3d11"),
             WINDOWING_REQUIRES_D3D11
         );
+        keep_winrt_factories_loaded();
         unsafe {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
         }
@@ -1737,6 +1738,46 @@ fn load_icon() -> Result<HICON> {
     Ok(HICON(handle.0))
 }
 
+/// Keeps WinRT activation-factory DLLs loaded for as long as `windows-core`
+/// caches pointers into them.
+///
+/// `windows-core`'s `FactoryCache` stores agile activation factories (such as
+/// `Windows.UI.ViewManagement.UISettings` in `Windows.UI.dll`) in process-global
+/// statics via `core::mem::forget`, and only calls `CoIncrementMTAUsage` when
+/// `RoGetActivationFactory` returns `CO_E_NOTINITIALIZED`. Because
+/// `WindowsPlatform::new` initializes an STA with `OleInitialize` first,
+/// `CoIncrementMTAUsage` is never called by `windows-core`. Dropping the last
+/// `WindowsPlatform` calls `OleUninitialize`, dropping the process COM
+/// apartment count to zero so `combase` unloads `Windows.UI.dll` while
+/// `FactoryCache` still points into it (`STATUS_ACCESS_VIOLATION` on the next
+/// activation).
+///
+/// Per `microsoft/windows-rs#1169`, `windows-rs` intentionally does not unload
+/// `FactoryCache` entries and recommends keeping a process-lifetime MTA via
+/// `CoIncrementMTAUsage`. If the call fails, logs a warning and leaves `PINNED`
+/// unset so startup continues and a later `WindowsPlatform::new` can retry.
+fn keep_winrt_factories_loaded() {
+    static PINNED: AtomicBool = AtomicBool::new(false);
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    if PINNED.load(Ordering::Acquire) {
+        return;
+    }
+    let _guard = LOCK.lock();
+    if PINNED.load(Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: `CoIncrementMTAUsage` has no preconditions and does not alter the
+    // calling thread's apartment model. The returned cookie is intentionally
+    // kept for the process lifetime, matching `windows-core`'s `FactoryCache`.
+    match unsafe { CoIncrementMTAUsage() } {
+        Ok(_) => PINNED.store(true, Ordering::Release),
+        Err(error) => {
+            log::warn!("unable to keep WinRT factories loaded: {error}");
+        }
+    }
+}
+
 #[inline]
 fn should_auto_hide_scrollbars() -> Result<bool> {
     let ui_settings = UISettings::new()?;
@@ -2162,6 +2203,42 @@ mod tests {
                 "a\nb\nc\rd".to_string(),
                 vec![6],
             )),
+        );
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn test_winrt_factories_survive_sequential_platform_lifetimes() {
+        const CHILD_ENV: &str = "GPUI_WINRT_FACTORY_CHILD";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            for _ in 0..2 {
+                let platform =
+                    super::WindowsPlatform::new(true).expect("WindowsPlatform::new(true)");
+                let settings = super::UISettings::new().expect("UISettings::new");
+                let _ = settings.AutoHideScrollBars().expect("AutoHideScrollBars");
+                drop(platform);
+            }
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("current test executable path");
+        let output = super::new_std_command(&exe)
+            .args([
+                "--exact",
+                "platform::tests::test_winrt_factories_survive_sequential_platform_lifetimes",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("failed to spawn isolated child test process");
+
+        assert!(
+            output.status.success(),
+            "child process failed with status {:?}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
         );
     }
 }
