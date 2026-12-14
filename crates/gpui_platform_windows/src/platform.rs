@@ -187,7 +187,7 @@ impl WindowsPlatform {
             headless || cfg!(feature = "d3d11"),
             WINDOWING_REQUIRES_D3D11
         );
-        keep_winrt_factories_loaded();
+        keep_winrt_factories_loaded()?;
         unsafe {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
         }
@@ -1738,44 +1738,24 @@ fn load_icon() -> Result<HICON> {
     Ok(HICON(handle.0))
 }
 
-/// Keeps WinRT activation-factory DLLs loaded for as long as `windows-core`
-/// caches pointers into them.
-///
-/// `windows-core`'s `FactoryCache` stores agile activation factories (such as
-/// `Windows.UI.ViewManagement.UISettings` in `Windows.UI.dll`) in process-global
-/// statics via `core::mem::forget`, and only calls `CoIncrementMTAUsage` when
-/// `RoGetActivationFactory` returns `CO_E_NOTINITIALIZED`. Because
-/// `WindowsPlatform::new` initializes an STA with `OleInitialize` first,
-/// `CoIncrementMTAUsage` is never called by `windows-core`. Dropping the last
-/// `WindowsPlatform` calls `OleUninitialize`, dropping the process COM
-/// apartment count to zero so `combase` unloads `Windows.UI.dll` while
-/// `FactoryCache` still points into it (`STATUS_ACCESS_VIOLATION` on the next
-/// activation).
-///
-/// Per `microsoft/windows-rs#1169`, `windows-rs` intentionally does not unload
-/// `FactoryCache` entries and recommends keeping a process-lifetime MTA via
-/// `CoIncrementMTAUsage`. If the call fails, logs a warning and leaves `PINNED`
-/// unset so startup continues and a later `WindowsPlatform::new` can retry.
-fn keep_winrt_factories_loaded() {
-    static PINNED: AtomicBool = AtomicBool::new(false);
-    static LOCK: Mutex<()> = Mutex::new(());
+/// `windows-core` caches agile WinRT factories for the process lifetime but
+/// doesn't keep COM alive if OLE is already initialized on first activation.
+/// Without a persistent MTA, the last `OleUninitialize` can unload the DLL
+/// behind a cached factory. Establish the MTA before allowing any activation:
+/// pinning it later cannot repair a stale pointer.
+/// See https://github.com/microsoft/windows-rs/issues/1169.
+fn keep_winrt_factories_loaded() -> Result<()> {
+    static PINNED: Mutex<bool> = Mutex::new(false);
 
-    if PINNED.load(Ordering::Acquire) {
-        return;
+    let mut pinned = PINNED.lock();
+    if !*pinned {
+        // SAFETY: This runs during platform startup, outside DllMain and process
+        // shutdown. We intentionally never decrement the MTA usage count so it
+        // outlives every platform, just like the cached factories.
+        unsafe { CoIncrementMTAUsage() }.context("unable to keep WinRT factories loaded")?;
+        *pinned = true;
     }
-    let _guard = LOCK.lock();
-    if PINNED.load(Ordering::Relaxed) {
-        return;
-    }
-    // SAFETY: `CoIncrementMTAUsage` has no preconditions and does not alter the
-    // calling thread's apartment model. The returned cookie is intentionally
-    // kept for the process lifetime, matching `windows-core`'s `FactoryCache`.
-    match unsafe { CoIncrementMTAUsage() } {
-        Ok(_) => PINNED.store(true, Ordering::Release),
-        Err(error) => {
-            log::warn!("unable to keep WinRT factories loaded: {error}");
-        }
-    }
+    Ok(())
 }
 
 #[inline]
@@ -2210,15 +2190,16 @@ mod tests {
     #[allow(clippy::disallowed_methods)]
     fn test_winrt_factories_survive_sequential_platform_lifetimes() {
         const CHILD_ENV: &str = "GPUI_WINRT_FACTORY_CHILD";
+        const COMPLETED: &str = "Both WinRT platform lifetimes completed";
 
         if std::env::var_os(CHILD_ENV).is_some() {
             for _ in 0..2 {
-                let platform =
+                let _platform =
                     super::WindowsPlatform::new(true).expect("WindowsPlatform::new(true)");
-                let settings = super::UISettings::new().expect("UISettings::new");
-                let _ = settings.AutoHideScrollBars().expect("AutoHideScrollBars");
-                drop(platform);
+                // Release UISettings before teardown, leaving only the cached factory.
+                super::should_auto_hide_scrollbars().expect("read scrollbar settings");
             }
+            println!("{COMPLETED}");
             return;
         }
 
@@ -2233,11 +2214,12 @@ mod tests {
             .output()
             .expect("failed to spawn isolated child test process");
 
+        // libtest also exits successfully when the exact filter matches no tests.
+        let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            output.status.success(),
-            "child process failed with status {:?}\nstdout:\n{}\nstderr:\n{}",
+            output.status.success() && stdout.contains(COMPLETED),
+            "child test did not complete (status {:?})\nstdout:\n{stdout}\nstderr:\n{}",
             output.status,
-            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
     }
