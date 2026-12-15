@@ -17,7 +17,6 @@ use windows::{
     core::{Owned, PCWSTR, w},
 };
 
-use crate::dispatcher::WindowsDispatcher;
 use crate::display::WindowsDisplay;
 #[cfg(feature = "d3d11")]
 use crate::graphics::GraphicsSession;
@@ -37,6 +36,22 @@ use gpui::*;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
+fn should_suppress_syschar(wparam: WPARAM, is_iconic: bool) -> bool {
+    let ch = wparam.0;
+    if ch == VK_SPACE.0 as usize {
+        return false;
+    }
+    if ch == VK_RETURN.0 as usize && is_iconic {
+        return false;
+    }
+    true
+}
+
+fn should_suppress_syscommand(wparam: WPARAM, lparam: LPARAM) -> bool {
+    let cmd = (wparam.0 & 0xFFF0) as u32;
+    cmd == SC_KEYMENU && lparam.0 != VK_SPACE.0 as isize
+}
+
 impl WindowsWindowInner {
     pub(super) fn handle_msg(
         self: &Rc<Self>,
@@ -44,8 +59,8 @@ impl WindowsWindowInner {
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
-    ) -> LRESULT {
-        let handled = match msg {
+    ) -> Option<isize> {
+        match msg {
             // `DefWindowProc` answers `MA_NOACTIVATE` for a left click on `HTCAPTION`.
             // The activation is only triggered when `DefWindowProc` handles the following `WM_NCLBUTTONDOWN`.
             // The GPUI event is dispatched in between, so a click handler runs while `active_window` is still
@@ -117,6 +132,8 @@ impl WindowsWindowInner {
             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
             WM_CHAR => self.handle_char_msg(wparam),
+            WM_SYSCHAR => self.handle_syschar_msg(handle, wparam),
+            WM_SYSCOMMAND => should_suppress_syscommand(wparam, lparam).then_some(0),
             WM_PASTE => self.handle_paste_msg(),
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
@@ -133,11 +150,6 @@ impl WindowsWindowInner {
             #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
             _ => None,
-        };
-        if let Some(n) = handled {
-            LRESULT(n)
-        } else {
-            unsafe { DefWindowProcW(handle, msg, wparam, lparam) }
         }
     }
 
@@ -249,9 +261,8 @@ impl WindowsWindowInner {
 
     fn handle_timer_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
         if wparam.0 == SIZE_MOVE_LOOP_TIMER_ID {
-            let mut runnables = self.main_receiver.clone().try_iter();
-            while let Some(Ok(runnable)) = runnables.next() {
-                WindowsDispatcher::execute_runnable(runnable);
+            if let Some(platform) = self.resources.platform.upgrade() {
+                platform.drain_during_resize();
             }
             self.handle_paint_msg(handle)
         } else {
@@ -357,7 +368,7 @@ impl WindowsWindowInner {
         self.state.hovered.set(false);
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
         // the flag for tight `is_cursor_visible()` semantics.
-        if let Some(platform) = self.platform.upgrade() {
+        if let Some(platform) = self.resources.platform.upgrade() {
             platform.restore_cursor_visibility();
         }
         if let Some(mut callback) = self.state.callbacks.hovered_status_change.take() {
@@ -380,10 +391,17 @@ impl WindowsWindowInner {
     }
 
     fn handle_syskeyup_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
-        let input = handle_key_event(wparam, lparam, &self.state, |keystroke, _| {
+        let virtual_key = VIRTUAL_KEY(wparam.loword());
+        let suppress_system_menu = matches!(virtual_key, VK_MENU | VK_LMENU | VK_RMENU | VK_F10);
+
+        let Some(input) = handle_key_event(wparam, lparam, &self.state, |keystroke, _| {
             PlatformInput::KeyUp(KeyUpEvent { keystroke })
-        })?;
-        let mut func = self.state.callbacks.input.take()?;
+        }) else {
+            return suppress_system_menu.then_some(0);
+        };
+        let Some(mut func) = self.state.callbacks.input.take() else {
+            return suppress_system_menu.then_some(0);
+        };
 
         func(input);
         self.state.callbacks.input.set(Some(func));
@@ -447,14 +465,22 @@ impl WindowsWindowInner {
         Some(0)
     }
 
+    fn handle_syschar_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
+        // SAFETY: `handle` is this window, live while its own message is dispatched; `IsIconic`
+        // only reads its state.
+        let is_iconic = unsafe { IsIconic(handle).as_bool() };
+        should_suppress_syschar(wparam, is_iconic).then_some(0)
+    }
+
     fn handle_paste_msg(self: &Rc<Self>) -> Option<isize> {
         let focus_id = self.with_input_handler(|handler| handler.focus_id())??;
-        let item = self.platform.upgrade()?.read_from_clipboard()?;
+        let item = self.resources.platform.upgrade()?.read_from_clipboard()?;
 
         // WM_PASTE can be sent while App is mutably borrowed, so defer both the query and the edit
         // and check that the original field still has focus before pasting.
         let this = Rc::downgrade(self);
-        self.executor
+        self.resources
+            .executor
             .spawn(async move {
                 let Some(this) = this.upgrade() else { return };
                 this.with_input_handler(|handler| {
@@ -875,7 +901,7 @@ impl WindowsWindowInner {
 
         let this = self.clone();
 
-        if !activated && let Some(platform) = self.platform.upgrade() {
+        if !activated && let Some(platform) = self.resources.platform.upgrade() {
             platform.restore_cursor_visibility();
         }
 
@@ -897,7 +923,8 @@ impl WindowsWindowInner {
             }
         }
 
-        self.executor
+        self.resources
+            .executor
             .spawn(async move {
                 this.state.a11y.update_window_focus(activated);
                 if let Some(mut func) = this.state.callbacks.active_status_change.take() {
@@ -1031,7 +1058,8 @@ impl WindowsWindowInner {
     fn set_display(self: &Rc<Self>, display: WindowsDisplay) {
         self.state.display.set(display);
         let this = self.clone();
-        self.executor
+        self.resources
+            .executor
             .spawn(async move {
                 if let Some(mut callback) = this.state.callbacks.display_changed.take() {
                     callback();
@@ -1217,7 +1245,7 @@ impl WindowsWindowInner {
         // This runs in the window procedure, so the update waits for the
         // executor. A listener may still own the input callback at this point.
         let window = Rc::downgrade(self);
-        let cancel = self.executor.spawn(async move {
+        let cancel = self.resources.executor.spawn(async move {
             let Some(window) = window.upgrade() else {
                 return;
             };
@@ -1347,7 +1375,7 @@ impl WindowsWindowInner {
                 | HTBOTTOMRIGHT
         );
         self.state.resizing_cursor.set(resizing);
-        self.apply_cursor(self.platform.upgrade()?.cursor_handle())
+        self.apply_cursor(self.resources.platform.upgrade()?.cursor_handle())
             .then_some(1)
     }
 
@@ -1392,11 +1420,15 @@ impl WindowsWindowInner {
 
                 if new_appearance != self.state.appearance.get() {
                     self.state.appearance.set(new_appearance);
-                    let mut callback = self.state.callbacks.appearance_changed.take()?;
-
-                    callback();
-                    self.state.callbacks.appearance_changed.set(Some(callback));
-                    configure_dwm_dark_mode(handle, new_appearance);
+                    configure_dwm_dark_mode(
+                        handle,
+                        new_appearance,
+                        self.resources.windows_build_number,
+                    );
+                    if let Some(mut callback) = self.state.callbacks.appearance_changed.take() {
+                        callback();
+                        self.state.callbacks.appearance_changed.set(Some(callback));
+                    }
                 }
             }
         }
@@ -1406,9 +1438,9 @@ impl WindowsWindowInner {
     fn handle_input_language_changed(&self) -> Option<isize> {
         unsafe {
             PostMessageW(
-                Some(self.platform_window_handle),
+                Some(self.resources.platform_window_handle),
                 WM_GPUI_KEYBOARD_LAYOUT_CHANGED,
-                WPARAM(self.validation_number),
+                WPARAM(self.resources.validation_number),
                 LPARAM(0),
             )
             .log_err();
@@ -1432,7 +1464,7 @@ impl WindowsWindowInner {
     /// Cloaking, e.g. switching virtual desktops, sends the window no message
     /// of its own.
     fn handle_presentability_changed(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
-        if wparam.0 != self.validation_number {
+        if wparam.0 != self.resources.validation_number {
             return None;
         }
         self.report_visibility();
@@ -1448,7 +1480,8 @@ impl WindowsWindowInner {
             return;
         }
         let this = self.clone();
-        self.executor
+        self.resources
+            .executor
             .spawn(async move {
                 let visibility = this.visibility();
                 if this.state.last_visibility.get() == Some(visibility) {
@@ -1470,7 +1503,7 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        if wparam.0 != self.validation_number {
+        if wparam.0 != self.resources.validation_number {
             return None;
         }
         match message {
@@ -1546,7 +1579,8 @@ impl WindowsWindowInner {
             self.state.callbacks.input.set(Some(func));
         } else {
             let this = self.clone();
-            self.executor
+            self.resources
+                .executor
                 .spawn(async move {
                     if let Some(mut func) = this.state.callbacks.input.take() {
                         func(ended);
@@ -1568,14 +1602,11 @@ impl WindowsWindowInner {
         let graphics = lparam.0 as *const GraphicsSession;
         // The sender keeps the graphics handle alive for the synchronous message.
         let graphics = unsafe { &*graphics };
-        match &mut *self.state.renderer.borrow_mut() {
-            crate::graphics::GraphicsRenderer::D3D11(renderer) => {
-                if let Err(err) = graphics.recover_renderer(renderer) {
-                    panic!("Device lost: {err}");
-                }
-            }
-            #[cfg(test)]
-            crate::graphics::GraphicsRenderer::Unrendered => return Some(0),
+        let Some(result) = self.state.renderer.borrow_mut().recover(graphics) else {
+            return Some(0);
+        };
+        if let Err(err) = result {
+            panic!("Device lost: {err}");
         }
         // Make sure the first `draw_window` after recovery (whether it comes
         // from the forced WM_GPUI_FORCE_UPDATE_WINDOW or a stray WM_PAINT in
@@ -1592,7 +1623,7 @@ impl WindowsWindowInner {
 
     #[inline]
     fn draw_window(&self, handle: HWND, force_render: bool) -> Option<isize> {
-        let Some(_guard) = self.state.draw_coordinator.try_begin_draw() else {
+        let Some(_guard) = self.resources.draw_coordinator.try_begin_draw() else {
             log::debug!("deferring re-entrant draw of window {handle:?}");
             if force_render {
                 self.state.force_render_pending.set(true);
@@ -1679,7 +1710,7 @@ impl WindowsWindowInner {
 
     /// Clear the hidden flag and restore the cursor immediately
     fn restore_cursor_after_hide(&self) {
-        if let Some(platform) = self.platform.upgrade()
+        if let Some(platform) = self.resources.platform.upgrade()
             && platform.restore_cursor_visibility()
         {
             self.apply_cursor(platform.cursor_handle());
@@ -1957,7 +1988,7 @@ mod tests {
 
         use crate::WindowsPlatform;
         use crate::graphics::GraphicsRenderer;
-        use crate::window::{WindowsWindowInner, window_from_hwnd};
+        use crate::window::WindowsWindowInner;
 
         struct SolidView;
 
@@ -2046,7 +2077,7 @@ mod tests {
             let _desktop = WindowsPlatform::lock_desktop_for_test();
             let result: Rc<RefCell<Option<Result<T, String>>>> = Rc::new(RefCell::new(None));
             let platform = Rc::new(WindowsPlatform::new(false).expect("WindowsPlatform::new"));
-            Application::with_platform(platform).run({
+            Application::with_platform(platform.clone()).run({
                 let result = result.clone();
                 move |cx| {
                     let options = WindowOptions {
@@ -2070,8 +2101,9 @@ mod tests {
                             let hwnd = window
                                 .update(cx, |_, window, _| window_hwnd(window))
                                 .map_err(|error| format!("window update failed: {error:#}"))??;
-                            let inner = window_from_hwnd(hwnd)
-                                .ok_or_else(|| "window_from_hwnd returned None".to_string())?;
+                            let inner = platform
+                                .window_for_test(hwnd)
+                                .ok_or_else(|| "window_for_test returned None".to_string())?;
                             let initial_size = swap_chain_size(&inner)
                                 .filter(|sz| sz.0 > 1 && sz.1 > 1)
                                 .ok_or_else(|| "initial swap chain was not sized".to_string())?;
