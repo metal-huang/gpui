@@ -34,8 +34,28 @@ use windows::{
     core::*,
 };
 
-use crate::graphics::{GraphicsSession, WINDOWING_REQUIRES_D3D11};
-use crate::*;
+use crate::clipboard::{read_from_clipboard, write_to_clipboard};
+use crate::destination_list::{DockMenuItem, JumpList, update_jump_list};
+use crate::direct_write::DirectWriteTextSystem;
+use crate::dispatcher::WindowsDispatcher;
+use crate::display::WindowsDisplay;
+use crate::graphics::{GraphicsSession, WINDOWING_REQUIRES_D3D11, WindowGraphics};
+use crate::keyboard::WindowsKeyboardLayout;
+use crate::messages::{
+    WM_GPUI_CURSOR_STYLE_CHANGED, WM_GPUI_DOCK_MENU_ACTION, WM_GPUI_FORCE_UPDATE_WINDOW,
+    WM_GPUI_GPU_DEVICE_LOST, WM_GPUI_KEYBOARD_LAYOUT_CHANGED, WM_GPUI_PRESENTABILITY_CHANGED,
+    WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
+};
+use crate::system_notifications::SystemNotificationState;
+use crate::util::{
+    get_window_long, load_cursor, set_window_long, system_appearance, windows_build_number,
+    windows_credentials_target_name,
+};
+use crate::vsync::VSyncProvider;
+use crate::window::{
+    DrawCoordinator, WindowsWindow, WindowsWindowInner, is_window_presentable, window_from_hwnd,
+};
+use crate::wrapper::SafeHwnd;
 use gpui::*;
 use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow};
 
@@ -79,6 +99,7 @@ pub struct WindowsPlatform {
 
 pub(crate) struct WindowsPlatformInner {
     state: WindowsPlatformState,
+    clipboard_image_preferences: RefCell<Option<ClipboardImagePreferences>>,
     raw_window_handles: std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
     shutting_down: Cell<bool>,
     closing_windows: RefCell<Vec<Task<()>>>,
@@ -89,17 +110,15 @@ pub(crate) struct WindowsPlatformInner {
     foreground_executor: ForegroundExecutor,
 }
 
-pub(crate) struct WindowsPlatformState {
+struct WindowsPlatformState {
     callbacks: PlatformCallbacks,
     jump_list: RefCell<JumpList>,
-    // NOTE: standard cursor handles don't need to close.
-    pub(crate) current_cursor: Cell<Option<HCURSOR>>,
-    /// Shared with each window so `WM_SETCURSOR` can read it directly.
-    pub(crate) cursor_visible: Arc<AtomicBool>,
+    current_cursor: Cell<(CursorStyle, HCURSOR)>,
+    cursor_visible: Cell<bool>,
     /// Shared with each window to coordinate draws across windows on the UI
     /// thread; see [`DrawCoordinator`].
-    pub(crate) draw_coordinator: Rc<DrawCoordinator>,
-    graphics: RefCell<Option<GraphicsSession>>,
+    draw_coordinator: Rc<DrawCoordinator>,
+    graphics: RefCell<Option<WindowGraphics>>,
     low_power_mode_enabled: Cell<bool>,
 }
 
@@ -117,20 +136,19 @@ struct PlatformCallbacks {
 }
 
 impl WindowsPlatformState {
-    fn new() -> Self {
+    fn new() -> Result<Self> {
         let callbacks = PlatformCallbacks::default();
         let jump_list = JumpList::new();
-        let current_cursor = load_cursor(CursorStyle::Arrow);
 
-        Self {
+        Ok(Self {
             callbacks,
             jump_list: RefCell::new(jump_list),
-            current_cursor: Cell::new(current_cursor),
-            cursor_visible: Arc::new(AtomicBool::new(true)),
+            current_cursor: Cell::new((CursorStyle::Arrow, load_cursor(CursorStyle::Arrow)?)),
+            cursor_visible: Cell::new(true),
             draw_coordinator: Rc::new(DrawCoordinator::new()),
             graphics: RefCell::new(None),
             low_power_mode_enabled: Cell::new(false),
-        }
+        })
     }
 }
 
@@ -185,6 +203,36 @@ impl WindowsPlatform {
             headless || cfg!(feature = "d3d11"),
             WINDOWING_REQUIRES_D3D11
         );
+        Self::create(headless)
+    }
+
+    /// Runs the native message loop for hidden test windows without a GPU or vsync.
+    #[cfg(test)]
+    pub(crate) fn for_window_tests() -> Result<Self> {
+        let platform = Self::create(false)?;
+        platform
+            .inner
+            .state
+            .graphics
+            .replace(Some(WindowGraphics::Unrendered));
+        Ok(platform)
+    }
+
+    /// Serializes tests that open windows on threads of the same process.
+    ///
+    /// Showing and activating a window races with other test windows for the
+    /// foreground. When Windows loses that race it can maximize a window without
+    /// sending `WM_MOVE` or `WM_SIZE`. `.config/nextest.toml` does the same across
+    /// processes.
+    #[cfg(test)]
+    pub(crate) fn lock_desktop_for_test() -> std::sync::MutexGuard<'static, ()> {
+        static DESKTOP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        DESKTOP
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn create(headless: bool) -> Result<Self> {
         keep_winrt_factories_loaded()?;
         unsafe {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
@@ -287,18 +335,8 @@ impl WindowsPlatform {
         })
     }
 
-    pub(crate) fn window_from_hwnd(&self, hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
+    fn window_from_hwnd(&self, hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
         self.inner.window_from_hwnd(hwnd)
-    }
-
-    #[inline]
-    fn post_message(&self, message: u32, wparam: WPARAM, lparam: LPARAM) {
-        self.raw_window_handles
-            .read()
-            .iter()
-            .for_each(|handle| unsafe {
-                PostMessageW(Some(handle.as_raw()), message, wparam, lparam).log_err();
-            });
     }
 
     fn generate_creation_info(&self) -> Result<WindowCreationInfo> {
@@ -312,8 +350,6 @@ impl WindowsPlatform {
         Ok(WindowCreationInfo {
             icon: self.icon,
             executor: self.foreground_executor.clone(),
-            current_cursor: self.inner.state.current_cursor.get(),
-            cursor_visible: self.inner.state.cursor_visible.clone(),
             drop_target_helper: self
                 .drop_target_helper
                 .clone()
@@ -403,6 +439,13 @@ impl WindowsPlatform {
     /// Panics if graphics can't be initialized, since the app can't start. Starts headless if this
     /// process can't show windows, for example when started over SSH.
     fn connect_initially(&self) {
+        #[cfg(test)]
+        if matches!(
+            *self.inner.state.graphics.borrow(),
+            Some(WindowGraphics::Unrendered)
+        ) {
+            return;
+        }
         let request = self
             .initial_windowing
             .borrow_mut()
@@ -444,7 +487,7 @@ impl WindowsPlatform {
                 );
             }
         });
-        *self.inner.state.graphics.borrow_mut() = Some(graphics);
+        *self.inner.state.graphics.borrow_mut() = Some(WindowGraphics::D3D11(graphics));
         self.begin_vsync_thread(device_monitor);
         Ok(())
     }
@@ -736,7 +779,7 @@ impl Platform for WindowsPlatform {
         let handle = window.get_raw_handle();
         self.raw_window_handles.write().push(TrackedWindow {
             handle: handle.into(),
-            frame_signal: window.state.frame_signal.clone(),
+            frame_signal: window.frame_signal(),
             presentable: AtomicBool::new(false),
         });
 
@@ -943,40 +986,38 @@ impl Platform for WindowsPlatform {
     }
 
     fn set_cursor_style(&self, style: CursorStyle) {
-        let hcursor = load_cursor(style);
-        if self.inner.state.current_cursor.get().map(|c| c.0) != hcursor.map(|c| c.0) {
-            self.post_message(
+        let state = &self.inner.state;
+        let (previous_style, previous_handle) = state.current_cursor.get();
+        if style == previous_style {
+            return;
+        }
+        let Some(handle) = load_cursor(style).log_err() else {
+            return;
+        };
+        state.current_cursor.set((style, handle));
+        if handle == previous_handle || !state.cursor_visible.get() {
+            return;
+        }
+        // SAFETY: Only the platform token crosses the queue. Dispatch reads the latest style.
+        unsafe {
+            PostMessageW(
+                Some(self.handle),
                 WM_GPUI_CURSOR_STYLE_CHANGED,
                 WPARAM(self.inner.validation_number),
-                LPARAM(hcursor.map_or(0, |c| c.0 as isize)),
-            );
-            self.inner.state.current_cursor.set(hcursor);
+                LPARAM(0),
+            )
+            .log_err();
         }
     }
 
     fn hide_cursor_until_mouse_moves(&self) {
-        if !self
-            .inner
-            .state
-            .cursor_visible
-            .swap(false, Ordering::Relaxed)
-        {
-            return;
-        }
-
-        for handle in self.raw_window_handles.read().iter() {
-            let Some(window) = window_from_hwnd(handle.as_raw()) else {
-                continue;
-            };
-            if window.state.hovered.get() {
-                unsafe { SetCursor(None) };
-                break;
-            }
+        if self.inner.state.cursor_visible.replace(false) {
+            self.inner.refresh_cursor();
         }
     }
 
     fn is_cursor_visible(&self) -> bool {
-        self.inner.state.cursor_visible.load(Ordering::Relaxed)
+        self.inner.state.cursor_visible.get()
     }
 
     fn should_auto_hide_scrollbars(&self) -> bool {
@@ -988,7 +1029,13 @@ impl Platform for WindowsPlatform {
     }
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        read_from_clipboard()
+        self.inner.read_from_clipboard()
+    }
+
+    fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {
+        self.inner
+            .clipboard_image_preferences
+            .replace(Some(preferences));
     }
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
@@ -1113,13 +1160,18 @@ impl Platform for WindowsPlatform {
 }
 
 impl WindowsPlatformInner {
+    pub(crate) fn read_from_clipboard(&self) -> Option<ClipboardItem> {
+        let preferences = self.clipboard_image_preferences.borrow().clone();
+        read_from_clipboard(preferences.as_ref())
+    }
+
     fn new(
         context: &mut PlatformWindowCreateContext,
         dispatcher: Arc<WindowsDispatcher>,
     ) -> Result<Rc<Self>> {
-        let state = WindowsPlatformState::new();
         Ok(Rc::new(Self {
-            state,
+            state: WindowsPlatformState::new()?,
+            clipboard_image_preferences: RefCell::default(),
             raw_window_handles: context.raw_window_handles.clone(),
             shutting_down: Cell::new(false),
             closing_windows: RefCell::default(),
@@ -1140,6 +1192,40 @@ impl WindowsPlatformInner {
             .iter()
             .find(|window| window.as_raw() == hwnd)
             .and_then(|window| window_from_hwnd(window.as_raw()))
+    }
+
+    pub(crate) fn cursor_handle(&self) -> Option<HCURSOR> {
+        let (_, handle) = self.state.current_cursor.get();
+        self.state.cursor_visible.get().then_some(handle)
+    }
+
+    /// Returns whether the cursor was hidden before this call.
+    pub(crate) fn restore_cursor_visibility(&self) -> bool {
+        !self.state.cursor_visible.replace(true)
+    }
+
+    fn refresh_cursor(&self) {
+        // SAFETY: GetCapture queries the calling UI thread.
+        let capture = unsafe { GetCapture() };
+        let owner = if capture.is_invalid() {
+            let mut point = POINT::default();
+            // SAFETY: `point` outlives the write and WindowFromPoint takes it by value.
+            unsafe {
+                if GetCursorPos(&mut point).is_err() {
+                    return;
+                }
+                WindowFromPoint(point)
+            }
+        } else {
+            capture
+        };
+        let Some(window) = self.window_from_hwnd(owner) else {
+            return;
+        };
+        if capture.is_invalid() && !window.is_hovered() {
+            return;
+        }
+        window.apply_cursor(self.cursor_handle());
     }
 
     fn translate_accelerator(&self, msg: &MSG) -> bool {
@@ -1172,7 +1258,8 @@ impl WindowsPlatformInner {
         lparam: LPARAM,
     ) -> LRESULT {
         let handled = match msg {
-            WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD
+            WM_GPUI_CURSOR_STYLE_CHANGED
+            | WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD
             | WM_GPUI_DOCK_MENU_ACTION
             | WM_GPUI_KEYBOARD_LAYOUT_CHANGED => self.handle_gpui_events(msg, wparam, lparam),
             #[cfg(feature = "d3d11")]
@@ -1201,6 +1288,10 @@ impl WindowsPlatformInner {
             #[cfg(feature = "d3d11")]
             WM_GPUI_FORCE_UPDATE_WINDOW => {
                 self.broadcast_recovery_message(message, lparam);
+                Some(0)
+            }
+            WM_GPUI_CURSOR_STYLE_CHANGED => {
+                self.refresh_cursor();
                 Some(0)
             }
             WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD => self.run_foreground_task(),
@@ -1418,16 +1509,15 @@ impl WindowsPlatformInner {
     fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
         let graphics = unsafe { (lparam.0 as *const GraphicsSession).as_ref()? };
         // A detached monitor can finish recovery after a new session has started.
-        if !self
-            .state
-            .graphics
-            .borrow()
-            .as_ref()
-            .is_some_and(|active| active.same_session(graphics))
-        {
+        if !matches!(
+            self.state.graphics.borrow().as_ref(),
+            Some(WindowGraphics::D3D11(active)) if active.same_session(graphics)
+        ) {
             return Some(0);
         }
-        self.state.graphics.replace(Some(graphics.clone()));
+        self.state
+            .graphics
+            .replace(Some(WindowGraphics::D3D11(graphics.clone())));
         self.broadcast_recovery_message(WM_GPUI_GPU_DEVICE_LOST, lparam);
         Some(0)
     }
@@ -1448,7 +1538,7 @@ impl WindowsPlatformInner {
             })
             .collect();
         for (hwnd, window) in windows {
-            if !window.destroyed.get() {
+            if !window.is_destroyed() {
                 unsafe {
                     SendMessageW(
                         hwnd,
@@ -1503,15 +1593,13 @@ impl Drop for WindowsPlatform {
 pub(crate) struct WindowCreationInfo {
     pub(crate) icon: HICON,
     pub(crate) executor: ForegroundExecutor,
-    pub(crate) current_cursor: Option<HCURSOR>,
-    pub(crate) cursor_visible: Arc<AtomicBool>,
     pub(crate) drop_target_helper: IDropTargetHelper,
     pub(crate) validation_number: usize,
     pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
     pub(crate) platform_window_handle: HWND,
     pub(crate) platform: Weak<WindowsPlatformInner>,
     pub(crate) windows_build_number: u32,
-    pub(crate) graphics: GraphicsSession,
+    pub(crate) graphics: WindowGraphics,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
 }
@@ -1902,8 +1990,7 @@ unsafe fn username_and_password(credential: &CREDENTIALW) -> Result<(String, Vec
 mod tests {
     use std::ffi::{OsStr, OsString};
 
-    use crate::clipboard::read_raw_clipboard_text;
-    use crate::{read_from_clipboard, write_to_clipboard};
+    use crate::clipboard::{read_raw_clipboard_text, write_to_clipboard};
     use gpui::ClipboardItem;
     use windows::Win32::Security::Credentials::{
         CRED_PERSIST_SESSION, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
@@ -1913,7 +2000,6 @@ mod tests {
 
     use super::{encode_restart_arguments, username_and_password};
 
-    #[cfg(feature = "d3d11")]
     #[test]
     fn quitting_with_an_open_window_releases_it() -> anyhow::Result<()> {
         use std::{cell::RefCell, rc::Rc};
@@ -1929,21 +2015,17 @@ mod tests {
             ClosingWindowWithDialog,
         }
 
+        let _desktop = WindowsPlatform::lock_desktop_for_test();
         for scenario in [
             QuitScenario::OpenWindow,
             QuitScenario::ClosingWindowWithDialog,
         ] {
-            let platform = Rc::new(WindowsPlatform::new(false)?);
+            let platform = Rc::new(WindowsPlatform::for_window_tests()?);
             let weak_platform = Rc::downgrade(&platform);
             let outcome = Rc::new(RefCell::new(None));
             Application::with_platform(platform.clone()).run({
                 let outcome = outcome.clone();
                 move |cx| {
-                    if cx.graphical_environment().is_none() {
-                        *outcome.borrow_mut() = Some(Ok(None));
-                        cx.quit();
-                        return;
-                    }
                     let options = WindowOptions {
                         show: false,
                         ..Default::default()
@@ -1969,7 +2051,7 @@ mod tests {
                                     Some(dialog)
                                 }
                             };
-                            Ok(Some((hwnd, Rc::downgrade(&inner), dialog)))
+                            Ok((hwnd, Rc::downgrade(&inner), dialog))
                         }
                         .await;
                         *outcome.borrow_mut() = Some(result);
@@ -1979,11 +2061,7 @@ mod tests {
                 }
             });
 
-            let Some((hwnd, window, dialog)) =
-                outcome.take().context("launch task did not run")??
-            else {
-                return Ok(());
-            };
+            let (hwnd, window, dialog) = outcome.take().context("launch task did not run")??;
             assert!(
                 weak_platform.upgrade().is_none(),
                 "platform retained after quit"
@@ -2001,7 +2079,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "d3d11")]
     async fn hold_dialog_until_quit(
         owner: std::rc::Rc<crate::dialog::DialogOwner>,
         cx: &mut gpui::AsyncApp,
@@ -2030,62 +2107,9 @@ mod tests {
         Ok(dialog)
     }
 
-    #[cfg(not(feature = "d3d11"))]
-    #[test]
-    fn test_platform_runs_headless_without_d3d11() -> anyhow::Result<()> {
-        use std::{cell::RefCell, rc::Rc};
-
-        use anyhow::Context as _;
-        use gpui::{
-            AppContext, Application, Empty, GraphicalEnvironment, WindowOptions, WindowingRequest,
-        };
-        use windows::Win32::UI::WindowsAndMessaging::PostQuitMessage;
-
-        use super::{WINDOWING_REQUIRES_D3D11, WindowsPlatform};
-
-        let error = WindowsPlatform::new(false)
-            .err()
-            .context("non-headless construction should fail without d3d11")?;
-        assert_eq!(error.to_string(), WINDOWING_REQUIRES_D3D11);
-        let platform = Rc::new(WindowsPlatform::new(true)?);
-        let environment = GraphicalEnvironment::detect();
-        let outcome = Rc::new(RefCell::new(None));
-        Application::with_platform(platform).run({
-            let outcome = outcome.clone();
-            move |cx| {
-                let headless = cx.graphical_environment().is_none();
-                let windowing = cx.request_windowing(WindowingRequest::Windowed(environment));
-                let window = cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty));
-                cx.foreground_executor()
-                    .spawn(async move {
-                        let windowing = windowing.await;
-                        let window = window.await;
-                        *outcome.borrow_mut() = Some((headless, windowing, window));
-                        unsafe { PostQuitMessage(0) };
-                    })
-                    .detach();
-            }
-        });
-
-        let (headless, windowing, window) = outcome.take().context("launch task did not run")?;
-        assert!(headless);
-        assert_eq!(
-            windowing.expect_err("windowing should fail").to_string(),
-            "a platform created headless can't switch windowing modes",
-        );
-        assert_eq!(
-            window
-                .expect_err("opening a window should fail")
-                .to_string(),
-            "cannot open windows while headless",
-        );
-        Ok(())
-    }
-
     /// A window activated while its accessibility adapter is in use, as when a screen reader
     /// asks for the tree just as the window comes up, still tells the adapter, so the screen
     /// reader finds the focused element.
-    #[cfg(feature = "d3d11")]
     #[test]
     fn test_activation_reaches_a_busy_accessibility_adapter() -> anyhow::Result<()> {
         use std::{cell::RefCell, rc::Rc};
@@ -2128,18 +2152,12 @@ mod tests {
             }
         }
 
-        let platform = Rc::new(WindowsPlatform::new(false)?);
+        let _desktop = WindowsPlatform::lock_desktop_for_test();
+        let platform = Rc::new(WindowsPlatform::for_window_tests()?);
         let outcome = Rc::new(RefCell::new(None));
         Application::with_platform(platform).run({
             let outcome = outcome.clone();
             move |cx| {
-                // Like the Windows window smoke test in CI, skip where no window can be shown.
-                if cx.graphical_environment().is_none() {
-                    *outcome.borrow_mut() = Some(Ok(None));
-                    // SAFETY: called on the thread whose message loop `run` drives.
-                    unsafe { PostQuitMessage(0) };
-                    return;
-                }
                 // Keep the window hidden so only the test sends WM_ACTIVATE.
                 let options = WindowOptions {
                     show: false,
@@ -2176,7 +2194,7 @@ mod tests {
                         {
                             // Let the activation tasks run while the adapter is still busy,
                             // without recursively polling the foreground executor.
-                            let _in_use = inner.state.a11y.hold_adapter();
+                            let _in_use = inner.hold_accessibility_adapter();
                             activate(WA_INACTIVE);
                             cx.spawn(async |_| {}).await;
                             activate(WA_ACTIVE);
@@ -2187,7 +2205,6 @@ mod tests {
                             .name("screen-reader")
                             .spawn(move |_| async move { screen_reader_finds_focus(hwnd) })
                             .await
-                            .map(Some)
                     }
                     .await;
                     *outcome.borrow_mut() = Some(result);
@@ -2208,10 +2225,7 @@ mod tests {
             }
         });
 
-        let Some(found_focus) = outcome.take().context("launch task did not run")?? else {
-            eprintln!("skipped: the platform started headless, so no window can be shown");
-            return Ok(());
-        };
+        let found_focus = outcome.take().context("launch task did not run")??;
         assert!(found_focus, "the screen reader found no focused element");
         Ok(())
     }
@@ -2382,6 +2396,7 @@ mod tests {
 
     #[test]
     fn test_clipboard() {
+        let read_from_clipboard = || crate::clipboard::read_from_clipboard(None);
         let item = ClipboardItem::new_string("你好，我是张小白".to_string());
         write_to_clipboard(item.clone());
         assert_eq!(read_from_clipboard(), Some(item));
