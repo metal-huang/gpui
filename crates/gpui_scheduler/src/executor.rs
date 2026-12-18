@@ -255,6 +255,26 @@ impl DedicatedBuilder {
         self
     }
 
+    /// Sets the scheduling priority of the dedicated thread.
+    ///
+    /// On Apple platforms, this sets the thread's QoS class (`High` maps to
+    /// `QOS_CLASS_USER_INTERACTIVE` and `Low` maps to `QOS_CLASS_UTILITY`).
+    /// This is currently a no-op on non-Apple platforms and under
+    /// `TestScheduler`.
+    pub fn priority(mut self, priority: Priority) -> Self {
+        self.options.priority = priority;
+        self
+    }
+
+    /// Starts a long-lived [`DedicatedExecutor`] with these options.
+    ///
+    /// Under `TestScheduler` the session runs on the deterministic test loop
+    /// and thread options such as name and priority are ignored.
+    #[track_caller]
+    pub fn executor(self) -> DedicatedExecutor {
+        DedicatedExecutor::from_builder(self)
+    }
+
     /// Spawns `f` on a fresh session pinned to its own [`LocalExecutor`]. See
     /// [`BackgroundExecutor::spawn_dedicated`].
     #[track_caller]
@@ -319,13 +339,46 @@ impl BackgroundExecutor {
         if priority == Priority::RealtimeAudio {
             return self.spawn_realtime(future);
         }
-        let schedule = self.schedule_with_priority(priority);
-        let location = Location::caller();
+        self.spawn_with_dispatch(future, move |scheduler, runnable| {
+            scheduler.schedule_background_with_priority(runnable, priority);
+        })
+    }
+
+    /// Runs synchronous work through [`Scheduler::schedule_blocking`].
+    /// Dropping the task cannot interrupt a closure that has started.
+    ///
+    /// [`TestScheduler`](crate::TestScheduler) queues the closure on its own thread by default.
+    /// A synchronous wait for another task or timer on that scheduler can deadlock.
+    /// Await dependencies first, or opt into `TestScheduler::allow_blocking_threads`
+    /// in native tests that require concurrency.
+    #[track_caller]
+    pub fn spawn_blocking<R: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> R + Send + 'static,
+    ) -> Task<R> {
+        self.spawn_with_dispatch(async move { work() }, |scheduler, runnable| {
+            scheduler.schedule_blocking(runnable);
+        })
+    }
+
+    #[track_caller]
+    fn spawn_with_dispatch<F>(
+        &self,
+        future: F,
+        dispatch: impl Fn(&dyn Scheduler, Runnable<RunnableMeta>) + Send + Sync + 'static,
+    ) -> Task<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let scheduler = Arc::downgrade(&self.scheduler);
+        let schedule = move |runnable| {
+            if let Some(scheduler) = scheduler.upgrade() {
+                dispatch(scheduler.as_ref(), runnable);
+            }
+        };
         let (runnable, task) = async_task::Builder::new()
-            .metadata(RunnableMeta {
-                location,
-                spawned: crate::SpawnTime(Instant::now()),
-            })
+            .metadata(RunnableMeta::new_with_callers_location())
             .spawn(move |_| future, schedule);
         runnable.schedule();
         Task(TaskState::Spawned(task))
@@ -408,18 +461,6 @@ impl BackgroundExecutor {
     pub fn dedicated(&self) -> DedicatedBuilder {
         DedicatedBuilder::new(self.scheduler.clone())
     }
-
-    fn schedule_with_priority(
-        &self,
-        priority: Priority,
-    ) -> impl Fn(Runnable<RunnableMeta>) + Send + Sync + 'static {
-        let scheduler = Arc::downgrade(&self.scheduler);
-        move |runnable| {
-            if let Some(scheduler) = scheduler.upgrade() {
-                scheduler.schedule_background_with_priority(runnable, priority);
-            }
-        }
-    }
 }
 
 /// A long-lived handle to one dedicated session: every future spawned on it
@@ -443,8 +484,13 @@ impl DedicatedExecutor {
     /// deterministic test loop; no real thread is created.
     #[track_caller]
     pub fn new(executor: &BackgroundExecutor) -> Self {
+        executor.dedicated().executor()
+    }
+
+    #[track_caller]
+    fn from_builder(builder: DedicatedBuilder) -> Self {
         let (sender, receiver) = flume::unbounded::<Runnable<RunnableMeta>>();
-        let session = executor.spawn_dedicated(move |_executor| async move {
+        let session = builder.spawn(move |_executor| async move {
             while let Ok(runnable) = receiver.recv_async().await {
                 runnable.run();
             }

@@ -114,6 +114,10 @@ impl Scheduler for PlatformScheduler {
         self.dispatcher.dispatch(runnable, priority);
     }
 
+    fn schedule_blocking(&self, runnable: Runnable<RunnableMeta>) {
+        self.dispatcher.dispatch_blocking(runnable);
+    }
+
     fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
         self.dispatcher.spawn_realtime(f);
     }
@@ -226,6 +230,16 @@ mod tests {
     }
 
     #[test]
+    fn spawn_blocking_uses_a_separate_pool() {
+        let foreground = crate::ForegroundExecutor::new(Arc::new(SmokeDispatcher));
+        let background = foreground.background_executor();
+        let task = background.spawn_blocking(|| (std::thread::current().id(), 42));
+        let (worker, result) = futures::executor::block_on(task);
+        assert_ne!(worker, std::thread::current().id());
+        assert_eq!(result, 42);
+    }
+
+    #[test]
     fn platform_executors_share_scheduler() {
         let foreground = crate::ForegroundExecutor::new(Arc::new(SmokeDispatcher));
         let background = foreground.background_executor();
@@ -284,6 +298,21 @@ mod tests {
             .spawn(|_executor| async move { std::thread::current().name().map(str::to_owned) });
         let name = futures::executor::block_on(task);
         assert_eq!(name.as_deref(), Some("named-dedicated"));
+    }
+
+    #[test]
+    fn dedicated_builder_executor_uses_configured_name_and_priority() {
+        let background =
+            BackgroundExecutor::new(Arc::new(PlatformScheduler::new(Arc::new(SmokeDispatcher))));
+        let dedicated = background
+            .dedicated()
+            .name("named-executor")
+            .priority(Priority::High)
+            .executor();
+        let name = futures::executor::block_on(
+            dedicated.spawn(async { std::thread::current().name().map(str::to_owned) }),
+        );
+        assert_eq!(name.as_deref(), Some("named-executor"));
     }
 
     #[test]

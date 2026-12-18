@@ -737,10 +737,6 @@ impl Platform for LinuxPlatform {
         log::info!("activate is not implemented on Linux, ignoring the call")
     }
 
-    fn hide(&self) {
-        log::info!("hide is not implemented on Linux, ignoring the call")
-    }
-
     fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
         self.connection.borrow().primary_display()
     }
@@ -992,10 +988,8 @@ impl Platform for LinuxPlatform {
         Ok(app_path)
     }
 
-    fn path_for_auxiliary_executable(&self, _name: &str) -> Result<PathBuf> {
-        Err(anyhow::Error::msg(
-            "Platform<LinuxPlatform>::path_for_auxiliary_executable is not implemented yet",
-        ))
+    fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
+        gpui_util::sibling_executable(name)
     }
 
     fn set_cursor_style(&self, style: CursorStyle) {
@@ -1273,6 +1267,14 @@ pub(super) fn get_xkb_compose_state(cx: &xkb::Context) -> Option<xkb::compose::S
         }
     }
     state
+}
+
+#[cfg(any(feature = "x11", feature = "wayland"))]
+pub(super) fn clipboard_image(item: &ClipboardItem) -> Option<&gpui::Image> {
+    item.entries().iter().find_map(|entry| match entry {
+        gpui::ClipboardEntry::Image(image) => Some(image),
+        gpui::ClipboardEntry::String(_) | gpui::ClipboardEntry::ExternalPaths(_) => None,
+    })
 }
 
 #[cfg(feature = "wayland")]
@@ -1972,6 +1974,9 @@ mod tests {
     }
 }
 
+#[cfg(all(test, any(feature = "x11", feature = "wayland")))]
+mod display_tests;
+
 #[cfg(test)]
 mod display_mode_tests {
     use std::{cell::Cell, process::Command};
@@ -2108,27 +2113,31 @@ mod display_mode_tests {
 
     type Scenario = fn(&mut AsyncApp) -> futures::future::LocalBoxFuture<'_, ()>;
 
+    pub(super) fn run_app(platform: Rc<LinuxPlatform>, scenario: Scenario) {
+        let completed = Rc::new(Cell::new(false));
+        Application::with_platform(platform)
+            .with_quit_mode(QuitMode::Explicit)
+            .run({
+                let completed = completed.clone();
+                move |cx| {
+                    cx.spawn(async move |cx| {
+                        scenario(cx).await;
+                        completed.set(true);
+                        cx.update(|cx| cx.quit());
+                    })
+                    .detach();
+                }
+            });
+        assert!(completed.get(), "scenario did not complete");
+    }
+
     /// Runs `scenario` on a headless platform in a child process, where `WAYLAND_DISPLAY` names a
     /// socket that doesn't exist.
     fn run_scenario(name: &str, modes: WindowingModes, scenario: Scenario) {
         if std::env::var(SCENARIO_ENV).as_deref() == Ok(name) {
             let platform = Rc::new(LinuxPlatform::new(modes));
             platform.set_initial_windowing(WindowingRequest::Headless);
-            let completed = Rc::new(Cell::new(false));
-            Application::with_platform(platform)
-                .with_quit_mode(QuitMode::Explicit)
-                .run({
-                    let completed = completed.clone();
-                    move |cx| {
-                        cx.spawn(async move |cx| {
-                            scenario(cx).await;
-                            completed.set(true);
-                            cx.update(|cx| cx.quit());
-                        })
-                        .detach();
-                    }
-                });
-            assert!(completed.get(), "scenario did not complete");
+            run_app(platform, scenario);
             return;
         }
 

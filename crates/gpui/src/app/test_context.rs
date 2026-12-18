@@ -1,14 +1,13 @@
 use crate::{
     Action, AnyView, AnyWindowHandle, App, AppCell, AppContext, AsyncApp, AvailableSpace,
     BackgroundExecutor, BorrowAppContext, Bounds, Capslock, ClipboardItem, Decorations, DisplayId,
-    Drawable, Element, Empty, EntityId, EventEmitter, ForegroundExecutor, Global, InputEvent,
-    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point, Render, Result, SharedString, Size,
+    Element, Empty, EntityId, EventEmitter, ForegroundExecutor, Global, InputEvent, Keystroke,
+    Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Platform, PlatformTextSystem, Point, Render, Result, SharedString, Size,
     SystemNotification, SystemNotificationResponse, Task, TestDispatcher, TextSystem,
     VisualContext, Window, WindowBounds, WindowHandle, WindowOptions, WindowVisibility,
     app::GpuiMode,
     platform::{TestPlatform, TestWindow},
-    window::{DrawPhase, ElementArenaScope},
 };
 use anyhow::{anyhow, bail};
 use futures::{Stream, StreamExt, channel::oneshot};
@@ -570,6 +569,17 @@ impl TestAppContext {
         self.foreground_executor.spawn(f(self.to_async()))
     }
 
+    /// Runs synchronous work on the test thread by default. If the closure must
+    /// wait for another scheduled task, call `cx.executor().allow_blocking_threads()`
+    /// first (native tests only). Enabling parking alone does not move the closure.
+    #[track_caller]
+    pub fn spawn_blocking<R: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> R + Send + 'static,
+    ) -> Task<R> {
+        self.background_executor.spawn_blocking(work)
+    }
+
     /// true if the given global is defined
     pub fn has_global<G: Global>(&self) -> bool {
         let app = self.app.borrow();
@@ -1067,25 +1077,7 @@ impl VisualTestContext {
     where
         E: Element,
     {
-        self.update(|window, cx| {
-            let arena_scope = ElementArenaScope::enter(&cx.element_arena);
-
-            window.invalidator.set_phase(DrawPhase::Prepaint);
-            let mut element = Drawable::new(f(window, cx));
-            element.layout_as_root(space.into(), window, cx);
-            window.with_absolute_element_offset(origin, |window| element.prepaint(window, cx));
-
-            window.invalidator.set_phase(DrawPhase::Paint);
-            let (request_layout_state, prepaint_state) = element.paint(window, cx);
-
-            window.invalidator.set_phase(DrawPhase::None);
-            window.refresh();
-
-            drop(element);
-            arena_scope.exit(&cx.element_arena).clear(cx);
-
-            (request_layout_state, prepaint_state)
-        })
+        self.update(|window, cx| window.draw_element_for_test(origin, space.into(), f, cx))
     }
 
     /// Simulate an event from the platform, e.g. a ScrollEvent
@@ -1346,6 +1338,43 @@ mod tests {
                 );
             })
         });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    async fn spawn_blocking_can_wait_for_test_thread(cx: &mut TestAppContext) {
+        let executor = cx.executor();
+        let caller = std::thread::current().id();
+        executor.allow_blocking_threads();
+        assert_eq!(
+            executor.spawn(async { std::thread::current().id() }).await,
+            caller
+        );
+        let (started, ready) = futures::channel::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let worker_executor = executor.clone();
+        let task = cx.spawn_blocking(move || {
+            let worker = std::thread::current().id();
+            assert!(!worker_executor.is_main_thread());
+            started.send(worker).unwrap();
+            wait.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+        });
+        executor.forbid_blocking_threads();
+        assert_ne!(ready.await.unwrap(), caller);
+        assert_eq!(
+            cx.spawn_blocking(|| std::thread::current().id()).await,
+            caller
+        );
+        release.send(42).unwrap();
+        assert_eq!(task.await, 42);
+
+        executor.allow_parking();
+        assert_eq!(
+            cx.spawn_blocking(|| std::thread::current().id()).await,
+            caller
+        );
+        executor.forbid_parking();
     }
 
     #[gpui::test]

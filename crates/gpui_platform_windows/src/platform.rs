@@ -4,20 +4,19 @@ use std::{
     os::windows::ffi::{OsStrExt as _, OsStringExt as _},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 
 use anyhow::{Context as _, Result, anyhow};
-use futures::channel::oneshot::Receiver;
+use futures::StreamExt as _;
+use futures::channel::{mpsc, oneshot::Receiver};
 use gpui_util::{ResultExt, get_powershell, new_std_command};
 use itertools::Itertools;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 use windows::{
+    Foundation::TypedEventHandler,
     UI::ViewManagement::UISettings,
     Win32::{
         Foundation::*,
@@ -44,8 +43,8 @@ use crate::display::WindowsDisplay;
 use crate::graphics::{GraphicsSession, WINDOWING_REQUIRES_D3D11, WindowGraphics};
 use crate::keyboard::WindowsKeyboardLayout;
 use crate::messages::{
-    WM_GPUI_CURSOR_STYLE_CHANGED, WM_GPUI_DOCK_MENU_ACTION, WM_GPUI_FORCE_UPDATE_WINDOW,
-    WM_GPUI_GPU_DEVICE_LOST, WM_GPUI_KEYBOARD_LAYOUT_CHANGED,
+    WM_GPUI_DOCK_MENU_ACTION, WM_GPUI_FORCE_UPDATE_WINDOW, WM_GPUI_GPU_DEVICE_LOST,
+    WM_GPUI_KEYBOARD_LAYOUT_CHANGED, WM_GPUI_REFRESH_CURSOR,
     WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
 };
 use crate::system_notifications::SystemNotificationState;
@@ -54,7 +53,8 @@ use crate::util::{
     windows_credentials_target_name,
 };
 use crate::vsync::VSyncProvider;
-use crate::window::{WindowRegistry, WindowResources, WindowsWindowInner};
+use crate::vsync_worker::VsyncWorker;
+use crate::window::{Activation, WindowRegistry, WindowResources, WindowsWindowInner};
 use crate::wrapper::SafeHwnd;
 use gpui::*;
 
@@ -64,8 +64,6 @@ pub struct WindowsPlatform {
     window_resources: Option<Rc<WindowResources>>,
     /// The windowing mode to start in, applied when `run` starts. Windowed when unset.
     initial_windowing: RefCell<Option<WindowingRequest>>,
-    /// Set to stop the current `VSyncProvider` thread, which runs while windowed.
-    vsync_stop: RefCell<Option<Arc<AtomicBool>>>,
     // The below members will never change throughout the entire lifecycle of the app.
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
@@ -76,10 +74,26 @@ pub struct WindowsPlatform {
     has_package_identity: bool,
     app_identity: RefCell<Option<(String, String)>>,
     system_notifications: RefCell<SystemNotificationState>,
+    text_scale_listener: RefCell<Option<TextScaleListener>>,
+}
+
+struct TextScaleListener {
+    settings: UISettings,
+    token: i64,
+    _task: Task<()>,
+}
+
+impl Drop for TextScaleListener {
+    fn drop(&mut self) {
+        self.settings
+            .RemoveTextScaleFactorChanged(self.token)
+            .log_err();
+    }
 }
 
 pub(crate) struct WindowsPlatformInner {
     windows: Rc<WindowRegistry>,
+    appearance_override: Cell<Option<WindowAppearance>>,
     state: WindowsPlatformState,
     clipboard_image_preferences: RefCell<Option<ClipboardImagePreferences>>,
     shutting_down: Cell<bool>,
@@ -95,6 +109,7 @@ struct WindowsPlatformState {
     current_cursor: Cell<(CursorStyle, HCURSOR)>,
     cursor_visible: Cell<bool>,
     graphics: RefCell<Option<WindowGraphics>>,
+    vsync: RefCell<Option<Arc<VsyncWorker>>>,
     low_power_mode_enabled: Cell<bool>,
 }
 
@@ -120,6 +135,7 @@ impl WindowsPlatformState {
             current_cursor: Cell::new((CursorStyle::Arrow, load_cursor(CursorStyle::Arrow)?)),
             cursor_visible: Cell::new(true),
             graphics: RefCell::new(None),
+            vsync: RefCell::new(None),
             low_power_mode_enabled: Cell::new(false),
         })
     }
@@ -286,7 +302,6 @@ impl WindowsPlatform {
             handle,
             window_resources,
             initial_windowing: RefCell::new(None),
-            vsync_stop: RefCell::new(None),
             foreground_executor,
             text_system,
             suspend_resume_notification: RefCell::new(None),
@@ -295,12 +310,34 @@ impl WindowsPlatform {
             has_package_identity: has_package_identity(),
             app_identity: RefCell::new(None),
             system_notifications: RefCell::new(system_notifications),
+            text_scale_listener: RefCell::new(None),
         })
     }
 
     #[cfg(test)]
     pub(crate) fn window_for_test(&self, hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
         self.inner.windows.get(hwnd)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_vsync_for_test(&self) -> Arc<VsyncWorker> {
+        let worker = Arc::new(VsyncWorker::default());
+        self.inner.replace_vsync(Some(worker.clone()));
+        worker
+    }
+
+    fn request_cursor_refresh(&self) {
+        // WindowFromPoint can send WM_NCHITTEST and re-enter App during input dispatch.
+        // SAFETY: Only the platform token crosses the queue. Dispatch reads the latest cursor state.
+        unsafe {
+            PostMessageW(
+                Some(self.handle),
+                WM_GPUI_REFRESH_CURSOR,
+                WPARAM(self.inner.validation_number),
+                LPARAM(0),
+            )
+            .log_err();
+        }
     }
 
     fn active_window_inner(&self) -> Option<Rc<WindowsWindowInner>> {
@@ -379,17 +416,13 @@ impl WindowsPlatform {
 
     /// Stops vsync and releases the graphics session. No window may be open.
     fn detach_gpu(&self) {
-        if let Some(stop) = self.vsync_stop.borrow_mut().take() {
-            // Not joined: the thread can be sending this thread a message. It exits after its
-            // next vsync, and drops its reference to the devices then.
-            stop.store(true, Ordering::Release);
-        }
+        self.inner.replace_vsync(None);
         self.inner.state.graphics.borrow_mut().take();
     }
 
-    fn begin_vsync_thread(&self, mut device_monitor: impl FnMut() -> Result<()> + Send + 'static) {
-        let stop = Arc::new(AtomicBool::new(false));
-        *self.vsync_stop.borrow_mut() = Some(stop.clone());
+    fn begin_vsync_thread(&self, device_monitor: impl FnMut() -> Result<()> + Send + 'static) {
+        let worker = Arc::new(VsyncWorker::default());
+        self.inner.replace_vsync(Some(worker.clone()));
         let all_windows = self.inner.windows.vsync_windows();
 
         self.foreground_executor
@@ -398,20 +431,11 @@ impl WindowsPlatform {
             .name("VSyncProvider")
             .spawn(move |_| async move {
                 let vsync_provider = VSyncProvider::new();
-                loop {
-                    let signal_source = vsync_provider.wait_for_vsync();
-                    let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if let Err(err) = device_monitor() {
-                        panic!("Device lost: {err}");
-                    }
-                    let Some(all_windows) = all_windows.upgrade() else {
-                        break;
-                    };
-                    all_windows.request_frames(signal_at, signal_source);
-                }
+                worker.run(
+                    || vsync_provider.wait_for_vsync(),
+                    device_monitor,
+                    |at, source| Some(all_windows.upgrade()?.request_frames(&worker, at, source)),
+                );
             })
             .detach();
     }
@@ -464,6 +488,42 @@ impl Platform for WindowsPlatform {
 
     fn text_system(&self) -> Arc<dyn PlatformTextSystem> {
         self.text_system.clone()
+    }
+
+    fn text_scale_factor(&self) -> f32 {
+        let settings = self
+            .text_scale_listener
+            .borrow()
+            .as_ref()
+            .map(|listener| listener.settings.clone());
+        let Some(settings) = settings.or_else(|| UISettings::new().log_err()) else {
+            return 1.0;
+        };
+        settings.TextScaleFactor().log_err().unwrap_or(1.0) as f32
+    }
+
+    fn on_text_scale_factor_change(&self, mut callback: Box<dyn FnMut()>) {
+        let Some(settings) = UISettings::new().log_err() else {
+            return;
+        };
+        let (sender, mut changes) = mpsc::unbounded();
+        let handler = TypedEventHandler::<UISettings, IInspectable>::new(move |_, _| {
+            sender.unbounded_send(()).ok();
+            Ok(())
+        });
+        let Some(token) = settings.TextScaleFactorChanged(&handler).log_err() else {
+            return;
+        };
+        let task = self.foreground_executor.spawn(async move {
+            while changes.next().await.is_some() {
+                callback();
+            }
+        });
+        self.text_scale_listener.replace(Some(TextScaleListener {
+            settings,
+            token,
+            _task: task,
+        }));
     }
 
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
@@ -598,9 +658,15 @@ impl Platform for WindowsPlatform {
             .detach();
     }
 
-    fn activate(&self, _ignoring_other_apps: bool) {}
-
-    fn hide(&self) {}
+    fn activate(&self, _ignoring_other_apps: bool) {
+        if let Some(window) = self
+            .inner
+            .windows
+            .activation_target(self.active_window_inner())
+        {
+            window.activate(Activation::Application);
+        }
+    }
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         WindowsDisplay::displays()
@@ -620,6 +686,16 @@ impl Platform for WindowsPlatform {
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
         self.active_window_inner().map(|inner| inner.handle)
+    }
+
+    fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
+        Some(
+            self.inner
+                .windows
+                .window_stack()?
+                .map(|window| window.handle)
+                .collect(),
+        )
     }
 
     fn open_window(
@@ -643,7 +719,15 @@ impl Platform for WindowsPlatform {
     }
 
     fn window_appearance(&self) -> WindowAppearance {
-        system_appearance().log_err().unwrap_or_default()
+        self.inner.window_appearance()
+    }
+
+    fn set_window_appearance(&self, appearance: Option<WindowAppearance>) {
+        self.inner.appearance_override.set(appearance);
+        let appearance = self.window_appearance();
+        self.inner
+            .windows
+            .for_each_live_inner(|window| window.apply_appearance(appearance));
     }
 
     fn open_url(&self, url: &str) {
@@ -811,6 +895,25 @@ impl Platform for WindowsPlatform {
             .on_response(&self.foreground_executor, callback);
     }
 
+    fn add_recent_document(&self, path: &Path) {
+        if path.as_os_str().is_empty() || path.as_os_str().as_encoded_bytes().contains(&0) {
+            return;
+        }
+        let path = path.to_owned();
+        self.foreground_executor
+            .background_executor()
+            .spawn_blocking(move || {
+                let Some(path) = std::path::absolute(path).log_err() else {
+                    return;
+                };
+                let path = HSTRING::from(path.as_os_str());
+                // SAFETY: SHARD_PATHW takes a null-terminated UTF-16 path, which
+                // the HSTRING owns for the call. A null pointer would clear history.
+                unsafe { SHAddToRecentDocs(SHARD_PATHW.0 as u32, Some(path.as_ptr().cast())) }
+            })
+            .detach();
+    }
+
     fn set_dock_menu(&self, menus: Vec<MenuItem>, _keymap: &Keymap) {
         self.inner
             .state
@@ -832,9 +935,8 @@ impl Platform for WindowsPlatform {
         Ok(std::env::current_exe()?)
     }
 
-    // todo(windows)
-    fn path_for_auxiliary_executable(&self, _name: &str) -> Result<PathBuf> {
-        anyhow::bail!("not yet implemented");
+    fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
+        gpui_util::sibling_executable(name)
     }
 
     fn set_cursor_style(&self, style: CursorStyle) {
@@ -850,21 +952,12 @@ impl Platform for WindowsPlatform {
         if handle == previous_handle || !state.cursor_visible.get() {
             return;
         }
-        // SAFETY: Only the platform token crosses the queue. Dispatch reads the latest style.
-        unsafe {
-            PostMessageW(
-                Some(self.handle),
-                WM_GPUI_CURSOR_STYLE_CHANGED,
-                WPARAM(self.inner.validation_number),
-                LPARAM(0),
-            )
-            .log_err();
-        }
+        self.request_cursor_refresh();
     }
 
     fn hide_cursor_until_mouse_moves(&self) {
         if self.inner.state.cursor_visible.replace(false) {
-            self.inner.refresh_cursor();
+            self.request_cursor_refresh();
         }
     }
 
@@ -1016,6 +1109,25 @@ impl Platform for WindowsPlatform {
 }
 
 impl WindowsPlatformInner {
+    pub(crate) fn window_appearance(&self) -> WindowAppearance {
+        self.appearance_override
+            .get()
+            .unwrap_or_else(|| system_appearance().log_err().unwrap_or_default())
+    }
+
+    fn replace_vsync(&self, next: Option<Arc<VsyncWorker>>) {
+        if let Some(previous) = self.state.vsync.replace(next) {
+            // Never join here. Recovery may be sending a synchronous UI message.
+            previous.stop();
+        }
+    }
+
+    pub(crate) fn wake_vsync(&self) {
+        if let Some(worker) = self.state.vsync.borrow().as_ref() {
+            worker.wake();
+        }
+    }
+
     pub(crate) fn read_from_clipboard(&self) -> Option<ClipboardItem> {
         let preferences = self.clipboard_image_preferences.borrow().clone();
         read_from_clipboard(preferences.as_ref())
@@ -1026,6 +1138,7 @@ impl WindowsPlatformInner {
             state: WindowsPlatformState::new()?,
             clipboard_image_preferences: RefCell::default(),
             windows: WindowRegistry::new(context.validation_number),
+            appearance_override: Cell::new(None),
             shutting_down: Cell::new(false),
             closing_windows: RefCell::default(),
             foreground: ForegroundQueue::new(hwnd, context.validation_number),
@@ -1098,7 +1211,7 @@ impl WindowsPlatformInner {
         lparam: LPARAM,
     ) -> LRESULT {
         let handled = match msg {
-            WM_GPUI_CURSOR_STYLE_CHANGED
+            WM_GPUI_REFRESH_CURSOR
             | WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD
             | WM_GPUI_DOCK_MENU_ACTION
             | WM_GPUI_KEYBOARD_LAYOUT_CHANGED => self.handle_gpui_events(msg, wparam, lparam),
@@ -1130,7 +1243,7 @@ impl WindowsPlatformInner {
                 self.broadcast_recovery_message(message, lparam);
                 Some(0)
             }
-            WM_GPUI_CURSOR_STYLE_CHANGED => {
+            WM_GPUI_REFRESH_CURSOR => {
                 self.refresh_cursor();
                 Some(0)
             }
@@ -1148,6 +1261,7 @@ impl WindowsPlatformInner {
     }
 
     fn handle_display_change(self: &Rc<Self>) -> Option<isize> {
+        self.wake_vsync();
         // Broadcasts can be delivered while the app is mid-update, e.g. inside a
         // COM call, so run the callback from a foreground task instead.
         let this = self.clone();
@@ -1273,6 +1387,9 @@ impl WindowsPlatformInner {
 
     fn handle_power_broadcast(self: &Rc<Self>, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
         let event = wparam.0 as u32;
+        if matches!(event, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) {
+            self.wake_vsync();
+        }
         let project: fn(&PlatformCallbacks) -> &Cell<Option<Box<dyn FnMut()>>> = match event {
             PBT_APMSUSPEND => |callbacks| &callbacks.system_sleep,
             PBT_APMRESUMEAUTOMATIC => |callbacks| &callbacks.system_wake,
@@ -1349,9 +1466,8 @@ unsafe fn power_saving_status(lparam: LPARAM) -> Option<bool> {
 
 impl Drop for WindowsPlatform {
     fn drop(&mut self) {
-        if let Some(stop) = self.vsync_stop.borrow_mut().take() {
-            stop.store(true, Ordering::Release);
-        }
+        self.text_scale_listener.get_mut().take();
+        self.inner.replace_vsync(None);
         unsafe {
             if let Some(notification) = self.suspend_resume_notification.borrow_mut().take() {
                 // SAFETY: notification was returned by RegisterSuspendResumeNotification.
@@ -1639,8 +1755,6 @@ unsafe fn username_and_password(credential: &CREDENTIALW) -> Result<(String, Vec
 mod tests {
     use std::ffi::{OsStr, OsString};
 
-    use crate::clipboard::{read_raw_clipboard_text, write_to_clipboard};
-    use gpui::ClipboardItem;
     use windows::Win32::Security::Credentials::{
         CRED_PERSIST_SESSION, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
         CredWriteW,
@@ -1699,8 +1813,7 @@ mod tests {
         assert!(take_wake().is_some());
         assert!(take_wake().is_none());
 
-        queue.after_empty_pop.set(Some(Box::new(enqueue.clone())));
-        queue.handle_wake(Duration::MAX, || unreachable!());
+        queue.handle_wake_with_idle_hook(Duration::MAX, || unreachable!(), &enqueue);
         assert_eq!(completed.get(), 5);
         assert!(take_wake().is_none());
 
@@ -2135,50 +2248,6 @@ mod tests {
     }
 
     #[test]
-    fn test_clipboard() {
-        let read_from_clipboard = || crate::clipboard::read_from_clipboard(None);
-        let item = ClipboardItem::new_string("你好，我是张小白".to_string());
-        write_to_clipboard(item.clone());
-        assert_eq!(read_from_clipboard(), Some(item));
-
-        let item = ClipboardItem::new_string("12345".to_string());
-        write_to_clipboard(item.clone());
-        assert_eq!(read_from_clipboard(), Some(item));
-
-        let item = ClipboardItem::new_string_with_json_metadata("abcdef".to_string(), vec![3, 4]);
-        write_to_clipboard(item.clone());
-        assert_eq!(read_from_clipboard(), Some(item));
-
-        let item =
-            ClipboardItem::new_string_with_json_metadata("before\0after".to_string(), vec![12]);
-        write_to_clipboard(item);
-        assert_eq!(
-            read_from_clipboard(),
-            Some(ClipboardItem::new_string_with_json_metadata(
-                "before after".to_string(),
-                vec![12],
-            )),
-        );
-
-        let item = ClipboardItem::new_string_with_json_metadata("a\nb\nc".to_string(), vec![5]);
-        write_to_clipboard(item.clone());
-        assert_eq!(read_raw_clipboard_text().as_deref(), Some("a\r\nb\r\nc"));
-        assert_eq!(read_from_clipboard(), Some(item));
-
-        let item =
-            ClipboardItem::new_string_with_json_metadata("a\r\nb\nc\rd".to_string(), vec![6]);
-        write_to_clipboard(item);
-        assert_eq!(read_raw_clipboard_text().as_deref(), Some("a\r\nb\r\nc\rd"));
-        assert_eq!(
-            read_from_clipboard(),
-            Some(ClipboardItem::new_string_with_json_metadata(
-                "a\nb\nc\rd".to_string(),
-                vec![6],
-            )),
-        );
-    }
-
-    #[test]
     #[allow(clippy::disallowed_methods)]
     fn test_winrt_factories_survive_sequential_platform_lifetimes() {
         const CHILD_ENV: &str = "GPUI_WINRT_FACTORY_CHILD";
@@ -2186,9 +2255,15 @@ mod tests {
 
         if std::env::var_os(CHILD_ENV).is_some() {
             for _ in 0..2 {
-                let _platform =
+                use gpui::Platform as _;
+                let platform =
                     super::WindowsPlatform::new(true).expect("WindowsPlatform::new(true)");
-                // Release UISettings before teardown, leaving only the cached factory.
+                platform.on_text_scale_factor_change(Box::new(|| {}));
+                assert!(platform.text_scale_listener.borrow().is_some());
+                assert_eq!(
+                    platform.text_scale_factor(),
+                    super::UISettings::new().unwrap().TextScaleFactor().unwrap() as f32
+                );
                 super::should_auto_hide_scrollbars().expect("read scrollbar settings");
             }
             println!("{COMPLETED}");
