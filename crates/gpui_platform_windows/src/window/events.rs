@@ -197,8 +197,8 @@ impl WindowsWindowInner {
                 return Some(0);
             }
             SIZE_RESTORED | SIZE_MAXIMIZED => {}
-            // Ignore `SIZE_MAXHIDE` / `SIZE_MAXSHOW`, which notify other windows when a
-            // popup is maximized or restored and do not change this window's client size.
+            // SIZE_MAXHIDE and SIZE_MAXSHOW notify popup windows when another
+            // window is maximized or restored. Their client size hasn't changed.
             _ => return Some(0),
         }
 
@@ -2237,46 +2237,69 @@ mod tests {
 
         #[test]
         fn test_duplicate_size_minimized_preserves_request_frame_callback() {
-            let (initial_size, restored_client_size, actual_size, has_frame, has_saved) =
-                with_test_window(|hwnd, inner, initial_size| {
-                    // SAFETY: `hwnd` is a live window owned by the current test thread.
-                    unsafe {
-                        let _ = ShowWindow(hwnd, SW_MINIMIZE);
-                    }
-                    // SAFETY: `hwnd` is a live window handle.
-                    if !unsafe { IsIconic(hwnd) }.as_bool() {
-                        return Err("ShowWindow(SW_MINIMIZE) did not make HWND iconic".to_string());
-                    }
-                    // SAFETY: `hwnd` is a live window owned by the current test thread.
-                    unsafe {
-                        SendMessageW(
-                            hwnd,
-                            WM_SIZE,
-                            Some(WPARAM(SIZE_MINIMIZED as usize)),
-                            Some(LPARAM(0)),
-                        );
-                    }
-                    widen_restore_rect(hwnd, 160)?;
-                    // SAFETY: `hwnd` is a live window owned by the current test thread.
-                    unsafe {
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
-                    }
-                    // SAFETY: `hwnd` is a live window handle.
-                    if unsafe { IsIconic(hwnd) }.as_bool() {
-                        return Err("ShowWindow(SW_RESTORE) left HWND iconic".to_string());
-                    }
-                    let restored_client_size = client_size(hwnd)?;
-                    let actual_size = swap_chain_size(&inner)
-                        .ok_or_else(|| "swap chain size missing after restore".to_string())?;
-                    Ok((
-                        initial_size,
-                        restored_client_size,
-                        actual_size,
-                        has_request_frame(&inner),
-                        has_saved_restore_callback(&inner),
-                    ))
-                });
+            let (
+                initial_size,
+                still_paused_while_iconic,
+                still_saved_while_iconic,
+                restored_client_size,
+                actual_size,
+                has_frame,
+                has_saved,
+            ) = with_test_window(|hwnd, inner, initial_size| {
+                // SAFETY: `hwnd` is a live window owned by the current test thread.
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                }
+                // SAFETY: `hwnd` is a live window handle.
+                if !unsafe { IsIconic(hwnd) }.as_bool() {
+                    return Err("ShowWindow(SW_MINIMIZE) did not make HWND iconic".to_string());
+                }
+                // SAFETY: `hwnd` is a live window owned by the current test thread.
+                unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_SIZE,
+                        Some(WPARAM(SIZE_MINIMIZED as usize)),
+                        Some(LPARAM(0)),
+                    );
+                    // A synthetic SIZE_RESTORED while the HWND is still iconic must be
+                    // ignored by the IsIconic guard before sync_geometry().
+                    SendMessageW(
+                        hwnd,
+                        WM_SIZE,
+                        Some(WPARAM(SIZE_RESTORED as usize)),
+                        Some(make_wm_size_lparam(initial_size.0, initial_size.1)),
+                    );
+                }
+                let still_paused_while_iconic = !has_request_frame(&inner);
+                let still_saved_while_iconic = has_saved_restore_callback(&inner);
+                widen_restore_rect(hwnd, 160)?;
+                // SAFETY: `hwnd` is a live window owned by the current test thread.
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                // SAFETY: `hwnd` is a live window handle.
+                if unsafe { IsIconic(hwnd) }.as_bool() {
+                    return Err("ShowWindow(SW_RESTORE) left HWND iconic".to_string());
+                }
+                let restored_client_size = client_size(hwnd)?;
+                let actual_size = swap_chain_size(&inner)
+                    .ok_or_else(|| "swap chain size missing after restore".to_string())?;
+                Ok((
+                    initial_size,
+                    still_paused_while_iconic,
+                    still_saved_while_iconic,
+                    restored_client_size,
+                    actual_size,
+                    has_request_frame(&inner),
+                    has_saved_restore_callback(&inner),
+                ))
+            });
 
+            assert!(
+                still_paused_while_iconic && still_saved_while_iconic,
+                "synthetic SIZE_RESTORED while IsIconic must not leave minimized state"
+            );
             assert!(
                 restored_client_size.0 > initial_size.0,
                 "expected restored client size {restored_client_size:?} to be wider than initial {initial_size:?}"
@@ -2296,12 +2319,27 @@ mod tests {
         fn test_size_maxhide_maxshow_and_replaced_callback_are_handled_safely() {
             let (
                 initial_size,
+                resize_calls_on_maxhide_show,
                 size_after_visible_maxhide_show,
                 size_after_minimized_maxhide_show,
                 still_saved_while_minimized,
                 still_paused_while_minimized,
                 new_callback_ran,
             ) = with_test_window(|hwnd, inner, initial_size| {
+                let resize_calls = Rc::new(Cell::new(0usize));
+                let resize_calls_cb = resize_calls.clone();
+                let mut prev_resize = inner.state.callbacks.resize.take();
+                inner
+                    .state
+                    .callbacks
+                    .resize
+                    .set(Some(Box::new(move |size, scale| {
+                        resize_calls_cb.set(resize_calls_cb.get() + 1);
+                        if let Some(callback) = prev_resize.as_mut() {
+                            callback(size, scale);
+                        }
+                    })));
+
                 // SAFETY: `hwnd` is a live window owned by the current test thread.
                 unsafe {
                     SendMessageW(
@@ -2342,6 +2380,7 @@ mod tests {
                         Some(LPARAM(0)),
                     );
                 }
+                let resize_calls_on_maxhide_show = resize_calls.get();
                 let size_after_minimized_maxhide_show =
                     swap_chain_size(&inner).ok_or_else(|| {
                         "swap chain missing after minimized MAXHIDE/MAXSHOW".to_string()
@@ -2374,6 +2413,7 @@ mod tests {
 
                 Ok((
                     initial_size,
+                    resize_calls_on_maxhide_show,
                     size_after_visible_maxhide_show,
                     size_after_minimized_maxhide_show,
                     still_saved_while_minimized,
@@ -2383,8 +2423,12 @@ mod tests {
             });
 
             assert_eq!(
+                resize_calls_on_maxhide_show, 0,
+                "SIZE_MAXHIDE/SIZE_MAXSHOW must not invoke the resize callback"
+            );
+            assert_eq!(
                 size_after_visible_maxhide_show, initial_size,
-                "SIZE_MAXHIDE/SIZE_MAXSHOW (lparam=0) must not shrink swap chain to 1x1"
+                "SIZE_MAXHIDE/SIZE_MAXSHOW while visible must not change swap chain size"
             );
             assert_eq!(
                 size_after_minimized_maxhide_show, initial_size,
