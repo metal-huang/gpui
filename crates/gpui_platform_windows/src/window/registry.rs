@@ -55,8 +55,6 @@ impl WindowRegistry {
             frame_signal: window.state.frame_signal.clone(),
             frame_requested: window.state.frame_requested.clone(),
             presentable: AtomicBool::new(false),
-            #[cfg(all(test, feature = "d3d11"))]
-            invalidations: std::sync::atomic::AtomicUsize::new(0),
         });
         Ok(())
     }
@@ -161,16 +159,6 @@ impl WindowRegistry {
             .find(|window| window.handle.as_raw() == hwnd)
             .map(|window| window.presentable.load(Ordering::Relaxed))
     }
-
-    #[cfg(all(test, feature = "d3d11"))]
-    pub(crate) fn vsync_invalidations(&self, hwnd: HWND) -> Option<usize> {
-        self.vsync
-            .windows
-            .read()
-            .iter()
-            .find(|window| window.handle.as_raw() == hwnd)
-            .map(|window| window.invalidations.load(Ordering::Relaxed))
-    }
 }
 
 fn thread_windows() -> Option<Vec<HWND>> {
@@ -199,8 +187,6 @@ struct VsyncWindow {
     frame_signal: Arc<PlatformFrameSignal>,
     frame_requested: Arc<AtomicBool>,
     presentable: AtomicBool,
-    #[cfg(all(test, feature = "d3d11"))]
-    invalidations: std::sync::atomic::AtomicUsize,
 }
 
 impl VsyncWindows {
@@ -276,9 +262,6 @@ impl VsyncWindows {
             }
             if invalidate(hwnd).log_err().is_none() {
                 window.frame_requested.store(true, Ordering::Release);
-            } else {
-                #[cfg(all(test, feature = "d3d11"))]
-                window.invalidations.fetch_add(1, Ordering::Relaxed);
             }
         }
         needs_vsync

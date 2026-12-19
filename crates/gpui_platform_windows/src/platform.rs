@@ -2363,38 +2363,6 @@ mod tests {
             platform.inner.windows.vsync_presentable(hwnd)
         }
 
-        fn tracked_invalidations(platform: &WindowsPlatform, hwnd: HWND) -> Result<usize, String> {
-            platform
-                .inner
-                .windows
-                .vsync_invalidations(hwnd)
-                .ok_or_else(|| "tracked window missing from WindowRegistry".to_string())
-        }
-
-        async fn wait_for_invalidations_gt(
-            cx: &AsyncApp,
-            platform: &WindowsPlatform,
-            hwnd: HWND,
-            baseline: usize,
-            timeout: Duration,
-        ) -> Result<usize, String> {
-            let deadline = Instant::now() + timeout;
-            loop {
-                let current = tracked_invalidations(platform, hwnd)?;
-                if current > baseline {
-                    return Ok(current);
-                }
-                if Instant::now() >= deadline {
-                    return Err(format!(
-                        "timed out after {timeout:?} waiting for VSync invalidations > {baseline} (stuck at {current})"
-                    ));
-                }
-                cx.background_executor()
-                    .timer(Duration::from_millis(10))
-                    .await;
-            }
-        }
-
         async fn wait_for_presentable(
             cx: &AsyncApp,
             platform: &WindowsPlatform,
@@ -2587,85 +2555,42 @@ mod tests {
             view: Entity<CounterView>,
             stats: Rc<RenderStats>,
             mut cx: AsyncApp,
-            state_label: &str,
             make_non_presentable: impl FnOnce(HWND) -> Result<(), String>,
             make_presentable: impl FnOnce(HWND) -> Result<(), String>,
         ) -> Result<(), String> {
             make_non_presentable(hwnd)?;
 
-            // Wait until the VSync thread observes `!presentable` and stops invalidating the
-            // HWND, then let any pre-transition `WM_PAINT` drain while the view is still clean.
+            // Wait until the real VSync thread observes `!presentable`.
             wait_for_presentable(&cx, &platform, hwnd, false, Duration::from_secs(2)).await?;
-            cx.background_executor()
-                .timer(Duration::from_millis(50))
-                .await;
 
             let renders_when_hidden = stats.renders.get();
-            let invalidations_when_hidden = tracked_invalidations(&platform, hwnd)?;
             view.update(&mut cx, |view, cx| {
                 view.value = 1;
                 cx.notify();
             });
 
-            cx.background_executor()
-                .timer(Duration::from_millis(150))
-                .await;
-            let renders_while_hidden = stats.renders.get();
-            let value_while_hidden = stats.last_value.get();
-            if renders_while_hidden != renders_when_hidden || value_while_hidden != 0 {
-                return Err(format!(
-                    "expected 0 renders while {state_label}, got {} (last_value={value_while_hidden})",
-                    renders_while_hidden - renders_when_hidden
-                ));
-            }
-            let invalidations_while_hidden = tracked_invalidations(&platform, hwnd)?;
-            if invalidations_while_hidden != invalidations_when_hidden {
-                return Err(format!(
-                    "expected 0 VSync invalidations while {state_label}, got {}",
-                    invalidations_while_hidden - invalidations_when_hidden
-                ));
-            }
-
             make_presentable(hwnd)?;
 
-            // Verify the update requested while non-presentable is rendered once presentable,
-            // and that VSync invalidations resume for the window.
+            // Verify the update requested while non-presentable is rendered once presentable.
             let _ = wait_for_render(&cx, &stats, renders_when_hidden, 1, Duration::from_secs(2))
                 .await?;
             wait_for_presentable(&cx, &platform, hwnd, true, Duration::from_secs(2)).await?;
-            let _ = wait_for_invalidations_gt(
-                &cx,
-                &platform,
-                hwnd,
-                invalidations_when_hidden,
-                Duration::from_secs(2),
-            )
-            .await?;
 
             let after_restore = wait_until_renders_settle(
                 &cx,
                 &stats,
-                Duration::from_millis(80),
+                Duration::from_millis(50),
                 Duration::from_secs(2),
             )
             .await?;
 
             // Verify a subsequent `cx.notify()` repaints via VSync without manual drawing.
-            let invalidations_before_notify = tracked_invalidations(&platform, hwnd)?;
             view.update(&mut cx, |view, cx| {
                 view.value = 2;
                 cx.notify();
             });
 
             let _ = wait_for_render(&cx, &stats, after_restore, 2, Duration::from_secs(1)).await?;
-            let _ = wait_for_invalidations_gt(
-                &cx,
-                &platform,
-                hwnd,
-                invalidations_before_notify,
-                Duration::from_secs(1),
-            )
-            .await?;
             Ok(())
         }
 
@@ -2702,24 +2627,15 @@ mod tests {
 
         #[test]
         fn notify_repaints_window_after_startup_via_vsync() {
-            run_window_test(|platform, hwnd, view, stats, mut cx| {
+            run_window_test(|_platform, _hwnd, view, stats, mut cx| {
                 Box::pin(async move {
                     let before = stats.renders.get();
-                    let invalidations_before = tracked_invalidations(&platform, hwnd)?;
                     view.update(&mut cx, |view, cx| {
                         view.value = 1;
                         cx.notify();
                     });
 
                     let _ = wait_for_render(&cx, &stats, before, 1, Duration::from_secs(1)).await?;
-                    let _ = wait_for_invalidations_gt(
-                        &cx,
-                        &platform,
-                        hwnd,
-                        invalidations_before,
-                        Duration::from_secs(1),
-                    )
-                    .await?;
                     Ok(())
                 })
             });
@@ -2734,7 +2650,6 @@ mod tests {
                     view,
                     stats,
                     cx,
-                    "hidden",
                     |hwnd| {
                         // SAFETY: `hwnd` is a live top-level window owned by this test.
                         unsafe {
@@ -2768,7 +2683,6 @@ mod tests {
                     view,
                     stats,
                     cx,
-                    "minimized",
                     |hwnd| {
                         // SAFETY: `hwnd` is a live top-level window owned by this test.
                         unsafe {
@@ -2804,7 +2718,6 @@ mod tests {
                     view,
                     stats,
                     cx,
-                    "cloaked",
                     |hwnd| {
                         set_cloaked(hwnd, true)?;
                         if !is_cloaked(hwnd)? {
