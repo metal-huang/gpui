@@ -6,7 +6,7 @@ mod registry;
 
 use std::{
     cell::{Cell, RefCell},
-    num::NonZeroIsize,
+    num::{NonZeroIsize, NonZeroU32},
     path::PathBuf,
     rc::{Rc, Weak},
     str::FromStr,
@@ -28,15 +28,14 @@ use windows::{
         Graphics::Dwm::*,
         Graphics::Gdi::*,
         System::{
-            Com::*, Diagnostics::Debug::MessageBeep, LibraryLoader::*, Memory::*, Ole::*,
-            SystemServices::*,
+            Com::*, Diagnostics::Debug::MessageBeep, LibraryLoader::*, Ole::*, SystemServices::*,
         },
         UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
     core::*,
 };
 
-use crate::clipboard::with_file_names;
+use crate::clipboard::{DropFiles, with_file_names};
 use crate::display::{
     WindowsDisplay, available_monitors, get_monitor_info, get_scale_factor_for_monitor,
 };
@@ -225,7 +224,7 @@ pub(crate) struct WindowsWindowInner {
     is_movable: bool,
     is_resizable: bool,
     is_minimizable: bool,
-    parent_hwnd: Option<HWND>,
+    modal_owner: Option<HWND>,
 }
 
 impl WindowsWindowState {
@@ -442,7 +441,10 @@ impl WindowsWindowState {
 
     fn restore_frame(&self) -> RestoreFrame {
         match self.restore.get() {
-            Some(Restore::Maximized(frame) | Restore::Fullscreen { frame, .. }) => frame,
+            // After a drag to the top of the screen maximizes the window, Windows
+            // corrects the restore position without sending WM_MOVE or WM_SIZE.
+            Some(Restore::Maximized(frame)) => self.normal_placement().unwrap_or(frame),
+            Some(Restore::Fullscreen { frame, .. }) => frame,
             None => {
                 let display = self.display.get();
                 RestoreFrame {
@@ -476,7 +478,7 @@ impl WindowsWindowState {
     fn window_bounds(&self) -> WindowBounds {
         match self.restore.get() {
             Some(Restore::Fullscreen { frame, .. }) => WindowBounds::Fullscreen(frame.logical()),
-            Some(Restore::Maximized(frame)) => WindowBounds::Maximized(frame.logical()),
+            Some(Restore::Maximized(_)) => WindowBounds::Maximized(self.restore_frame().logical()),
             None => WindowBounds::Windowed(self.bounds()),
         }
     }
@@ -582,7 +584,7 @@ impl WindowsWindowInner {
             is_resizable: context.is_resizable,
             is_minimizable: context.is_minimizable,
             system_settings: WindowsSystemSettings::new(),
-            parent_hwnd: context.parent_hwnd,
+            modal_owner: context.modal_owner,
         }))
     }
 
@@ -825,7 +827,7 @@ struct WindowCreateContext {
     resources: Rc<WindowResources>,
     appearance: WindowAppearance,
     graphics: WindowGraphics,
-    parent_hwnd: Option<HWND>,
+    modal_owner: Option<HWND>,
     border_offset: WindowBorderOffset,
     restore: Option<Restore>,
 }
@@ -841,10 +843,15 @@ impl WindowResources {
         self.registry.register(&this)?;
         this.wake_vsync_if_shown();
 
-        // Both show the window in the state it was created in, while
-        // `SW_SHOWNOACTIVATE` would restore a maximized window.
         let show = if params.show && !params.focus {
+            // Keeps the state the window was created in, while
+            // `SW_SHOWNOACTIVATE` would restore a maximized window.
             SW_SHOWNA
+        } else if this.state.is_maximized() {
+            // For a process's first `SW_SHOW`, Windows uses the launcher's show
+            // command instead. Explorer passes `SW_SHOWNORMAL`, which would
+            // restore the window.
+            SW_SHOWMAXIMIZED
         } else {
             SW_SHOW
         };
@@ -868,12 +875,6 @@ impl WindowResources {
         params: &WindowParams,
         graphics: WindowGraphics,
     ) -> Result<Rc<WindowsWindowInner>> {
-        // Native popups are not implemented on Windows yet. Rejecting lets callers fall back to
-        // gpui's in-window popovers.
-        if let WindowKind::AnchoredPopup(_) = params.kind {
-            return Err(popup::PopupNotSupportedError.into());
-        }
-
         let windows_build_number = self.windows_build_number;
         #[cfg(test)]
         anyhow::ensure!(
@@ -881,19 +882,21 @@ impl WindowResources {
             "unrendered test windows must stay hidden"
         );
         register_window_class(self.icon);
-        let parent_hwnd = if params.kind == WindowKind::Dialog {
-            let parent_window = unsafe { GetActiveWindow() };
-            if parent_window.is_invalid() {
-                None
-            } else {
-                // Disable the parent window to make this dialog modal
-                unsafe {
-                    EnableWindow(parent_window, false).as_bool();
-                };
-                Some(parent_window)
+        let owner = match params.kind {
+            WindowKind::Normal | WindowKind::PopUp => None,
+            WindowKind::AnchoredPopup(_) => return Err(popup::PopupNotSupportedError.into()),
+            WindowKind::Floating => {
+                // SAFETY: GetActiveWindow only queries the calling UI thread.
+                self.registry
+                    .get(unsafe { GetActiveWindow() })
+                    .filter(|window| window.can_activate() && !window.is_popup())
+                    .map(|window| window.hwnd)
             }
-        } else {
-            None
+            WindowKind::Dialog => {
+                // SAFETY: GetActiveWindow only queries the calling UI thread.
+                let hwnd = unsafe { GetActiveWindow() };
+                (!hwnd.is_invalid()).then_some(hwnd)
+            }
         };
         let hide_title_bar = params
             .titlebar
@@ -924,6 +927,9 @@ impl WindowResources {
             let dwexstyle = if params.kind == WindowKind::Dialog {
                 dwstyle |= WS_POPUP | WS_CAPTION;
                 WS_EX_DLGMODALFRAME
+            } else if owner.is_some() {
+                dwstyle |= WS_POPUP;
+                WINDOW_EX_STYLE::default()
             } else {
                 WS_EX_APPWINDOW
             };
@@ -976,6 +982,13 @@ impl WindowResources {
                 }),
             ),
         };
+        let modal_owner = owner.filter(|_| params.kind == WindowKind::Dialog);
+        if let Some(hwnd) = modal_owner {
+            // SAFETY: Only a modal dialog disables its owner until WM_DESTROY.
+            unsafe {
+                let _ = EnableWindow(hwnd, false);
+            }
+        }
         let mut context = WindowCreateContext {
             inner: None,
             handle,
@@ -988,7 +1001,7 @@ impl WindowResources {
             resources: self.clone(),
             appearance,
             graphics,
-            parent_hwnd,
+            modal_owner,
             border_offset,
             restore,
         };
@@ -1002,7 +1015,7 @@ impl WindowResources {
                 rect.top,
                 rect.right - rect.left,
                 rect.bottom - rect.top,
-                parent_hwnd,
+                owner,
                 None,
                 Some(hinstance.into()),
                 Some(&context as *const _ as *const _),
@@ -1075,7 +1088,6 @@ impl Drop for WindowsWindow {
             }
             // SAFETY: the owner thread still has a live HWND and no dialog is using it.
             unsafe {
-                RevokeDragDrop(this.hwnd).log_err();
                 DestroyWindow(this.hwnd).log_err();
             }
         });
@@ -1088,6 +1100,84 @@ impl Drop for WindowsWindow {
 }
 
 impl PlatformWindow for WindowsWindow {
+    fn debug_state(&self) -> serde_json::Value {
+        let state = &self.state;
+        let restore = state.restore.get().map(|restore| {
+            let (mode, frame) = match restore {
+                Restore::Maximized(frame) => ("maximized", frame),
+                Restore::Fullscreen { frame, style: _ } => ("fullscreen", frame),
+            };
+            serde_json::json!({
+                "mode": mode,
+                "frame": frame.bounds,
+                "capture_scale": frame.capture_scale,
+            })
+        });
+        let display = state.display.get();
+        let cached = serde_json::json!({
+            "frame": state.frame.get(),
+            "client_size": state.client_size.get(),
+            "scale_factor": state.scale_factor.get(),
+            "monitor_bounds": display.physical_bounds(),
+            "restore": restore,
+            "last_visibility": state.last_visibility.get().map(|value| format!("{value:?}")),
+            "frame_requested": state.frame_requested.load(Ordering::Relaxed),
+            "force_render_pending": state.force_render_pending.get(),
+        });
+        let hwnd = self.hwnd;
+        let native = (!self.destroyed.get()).then(|| {
+            let placement = state.placement().ok().map(|placement| {
+                serde_json::json!({
+                    "show_cmd": placement.showCmd,
+                    "flags": placement.flags.0,
+                    "normal_position": rect_bounds(placement.rcNormalPosition),
+                })
+            });
+            let mut client = RECT::default();
+            // SAFETY: These queries run on the HWND's owner thread. The client
+            // rectangle is writable and no handles escape the snapshot.
+            let (dpi, monitor, client_size) = unsafe {
+                let dpi = NonZeroU32::new(GetDpiForWindow(hwnd));
+                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+                let client_size = GetClientRect(hwnd, &mut client)
+                    .ok()
+                    .map(|()| rect_bounds(client).size);
+                (dpi, monitor, client_size)
+            };
+            let monitor = (!monitor.is_invalid()).then_some(monitor);
+            // SAFETY: These queries only compare or inspect the live window handle.
+            let (active, visible, minimized, maximized) = unsafe {
+                (
+                    GetActiveWindow() == hwnd,
+                    IsWindowVisible(hwnd).as_bool(),
+                    IsIconic(hwnd).as_bool(),
+                    IsZoomed(hwnd).as_bool(),
+                )
+            };
+            serde_json::json!({
+                "frame": state.measure_frame().ok(),
+                "client_size": client_size,
+                "dpi": dpi,
+                "scale_factor": dpi.map(|dpi| dpi.get() as f32 / USER_DEFAULT_SCREEN_DPI as f32),
+                "monitor_matches_cache": monitor.map(|monitor| monitor == display.handle),
+                "monitor_bounds": monitor.and_then(|monitor| get_monitor_info(monitor).ok())
+                    .map(|info| rect_bounds(info.monitorInfo.rcMonitor)),
+                "active": active,
+                "visible": visible,
+                "minimized": minimized,
+                "maximized": maximized,
+                "cloaked": window_cloaked(hwnd),
+                "placement": placement,
+            })
+        });
+        serde_json::json!({
+            "destroyed": self.destroyed.get(),
+            "geometry_units": "device_pixels",
+            "cached": cached,
+            "native": native,
+        })
+    }
+
     fn bounds(&self) -> Bounds<Pixels> {
         self.state.bounds()
     }
@@ -1820,47 +1910,13 @@ fn start_file_drag(hwnd: HWND, global: Owned<HGLOBAL>) -> Result<DROPEFFECT> {
 }
 
 fn drop_files_global(paths: &FileDragPaths) -> Result<Owned<HGLOBAL>> {
-    use std::os::windows::ffi::OsStrExt as _;
-
-    let mut wide = Vec::<u16>::new();
+    let mut files = DropFiles::default();
     for (path, _) in paths.entries() {
-        let start = wide.len();
-        wide.extend(path.as_os_str().encode_wide());
-        if wide[start..].contains(&0) {
-            log::warn!("start_external_drag skipped path containing a nul character");
-            wide.truncate(start);
-            continue;
+        if let Err(error) = files.push(path) {
+            log::warn!("start_external_drag skipped path: {error}");
         }
-        wide.push(0);
     }
-    anyhow::ensure!(!wide.is_empty(), "no paths to drag");
-    wide.push(0);
-
-    let header_size = std::mem::size_of::<DROPFILES>();
-    // SAFETY: The allocation holds the `DROPFILES` header followed by `wide`, and both writes
-    // stay within it. `GlobalLock` returns memory aligned for any type, and the header size
-    // keeps the path list `u16`-aligned. `global` frees the memory on the error path.
-    unsafe {
-        let global = Owned::new(GlobalAlloc(
-            GMEM_MOVEABLE,
-            header_size + std::mem::size_of_val(wide.as_slice()),
-        )?);
-        let ptr = GlobalLock(*global);
-        anyhow::ensure!(!ptr.is_null(), "GlobalLock returned null");
-        ptr.cast::<DROPFILES>().write(DROPFILES {
-            pFiles: header_size as u32,
-            pt: POINT::default(),
-            fNC: false.into(),
-            fWide: true.into(),
-        });
-        std::ptr::copy_nonoverlapping(
-            wide.as_ptr(),
-            ptr.cast::<u8>().add(header_size).cast::<u16>(),
-            wide.len(),
-        );
-        GlobalUnlock(*global).ok();
-        Ok(global)
-    }
+    files.into_global()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1993,9 +2049,14 @@ struct RestoreFrame {
 
 impl RestoreFrame {
     fn scale_factor(self) -> f32 {
-        get_scale_factor_for_monitor(self.monitor)
-            .log_err()
-            .unwrap_or(self.capture_scale)
+        match get_scale_factor_for_monitor(self.monitor) {
+            Ok(scale) => scale,
+            Err(error) if error.code() == E_HANDLE => self.capture_scale,
+            Err(error) => {
+                gpui_util::log_err(&error);
+                self.capture_scale
+            }
+        }
     }
 
     fn logical(self) -> Bounds<Pixels> {
@@ -2161,7 +2222,7 @@ impl WindowBorderOffset {
     }
 }
 
-const WINDOW_CLASS_NAME: PCWSTR = w!("Zed::Window");
+const WINDOW_CLASS_NAME: PCWSTR = w!("GPUI::Window");
 
 fn register_window_class(icon_handle: HICON) {
     static ONCE: Once = Once::new();
@@ -2240,7 +2301,7 @@ fn get_module_handle() -> HMODULE {
         let mut h_module = std::mem::zeroed();
         GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            windows::core::w!("ZedModule"),
+            WINDOW_CLASS_NAME,
             &mut h_module,
         )
         .expect("Unable to get module handle"); // this should never fail
@@ -2478,7 +2539,12 @@ fn is_shown_and_not_minimized(hwnd: HWND) -> bool {
 }
 
 fn is_cloaked(hwnd: HWND) -> bool {
+    window_cloaked(hwnd).unwrap_or(false)
+}
+
+fn window_cloaked(hwnd: HWND) -> Option<bool> {
     let mut cloaked = 0u32;
+    // SAFETY: DWMWA_CLOAKED writes a DWORD into the supplied buffer.
     unsafe {
         DwmGetWindowAttribute(
             hwnd,
@@ -2487,7 +2553,8 @@ fn is_cloaked(hwnd: HWND) -> bool {
             std::mem::size_of::<u32>() as u32,
         )
     }
-    .is_ok_and(|()| cloaked != 0)
+    .ok()
+    .map(|()| cloaked != 0)
 }
 
 #[cfg(test)]
@@ -2502,6 +2569,58 @@ mod tests {
     use std::{cell::Cell, path::PathBuf, time::Duration};
     use windows::Win32::UI::Shell::HDROP;
     use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON};
+
+    #[test]
+    fn debug_state_distinguishes_cached_native_and_destroyed_windows() -> anyhow::Result<()> {
+        use anyhow::ensure;
+        use gpui::{AsyncApp, Platform, PlatformWindow, WindowBounds};
+        use std::rc::Rc;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let snapshot = AsyncApp::update(cx, |cx| cx.debug_state());
+                let window = &snapshot["windows"][0]["platform"];
+                let native = &window["native"];
+                ensure!(native["visible"] == false);
+                ensure!(native["active"] == false);
+                ensure!(native["minimized"] == false);
+                ensure!(native["monitor_matches_cache"] == true);
+                ensure!(
+                    native["frame"].is_object() && native["frame"] == window["cached"]["frame"]
+                );
+                ensure!(native["placement"]["normal_position"].is_object());
+                ensure!(
+                    snapshot["platform"]["registered_window_ids"]
+                        == serde_json::json!([inner.handle.window_id().as_u64()])
+                );
+
+                let scale = inner.state.scale_factor.replace(0.5);
+                let stale = AsyncApp::update(cx, |cx| cx.debug_state());
+                inner.state.scale_factor.set(scale);
+                let stale = &stale["windows"][0]["platform"];
+                ensure!(stale["cached"]["scale_factor"] == 0.5);
+                ensure!(stale["native"]["scale_factor"] == scale);
+                ensure!(stale["native"]["dpi"] == native["dpi"]);
+                ensure!(native["dpi"].is_u64());
+
+                // SAFETY: The hidden HWND belongs to this test's UI thread.
+                unsafe {
+                    DestroyWindow(hwnd)?;
+                }
+                let destroyed = super::WindowsWindow { inner }.debug_state();
+                ensure!(destroyed["destroyed"] == true);
+                ensure!(destroyed["native"].is_null());
+                ensure!(platform.debug_state()["registered_window_ids"] == serde_json::json!([]));
+                Ok(())
+            },
+        )?
+    }
 
     #[test]
     fn a_hidden_window_does_not_require_vsync() -> anyhow::Result<()> {
@@ -3045,8 +3164,8 @@ mod tests {
     #[test]
     fn window_stack_tracks_native_order_and_teardown() -> anyhow::Result<()> {
         use super::{
-            DestroyWindow, HWND_TOP, RevokeDragDrop, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOSIZE, SetWindowPos, ShowWindow,
+            DestroyWindow, HWND_TOP, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SetWindowPos, ShowWindow,
         };
         use gpui::{AppContext, Empty, Platform, WindowBounds, WindowOptions};
         use std::rc::Rc;
@@ -3081,7 +3200,6 @@ mod tests {
                     anyhow::ensure!(platform.window_stack() == Some(vec![newer, older]));
                     SetWindowPos(first, Some(HWND_TOP), 0, 0, 0, 0, flags)?;
                     anyhow::ensure!(platform.window_stack() == Some(vec![older, newer]));
-                    RevokeDragDrop(first)?;
                     DestroyWindow(first)?;
                 }
                 anyhow::ensure!(platform.window_stack() == Some(vec![newer]));
@@ -3158,10 +3276,124 @@ mod tests {
         )?
     }
 
+    async fn open_on_private_desktop(
+        cx: &mut gpui::AsyncWindowContext,
+        kind: gpui::WindowKind,
+    ) -> anyhow::Result<super::HWND> {
+        use gpui::{AppContext, Empty, WindowOptions};
+
+        let options = WindowOptions {
+            show: false,
+            kind,
+            ..Default::default()
+        };
+        let handle = cx.open_window(options, |_, cx| cx.new(|_| Empty)).await?;
+        let hwnd = handle.update(cx, |_, window, _| window_hwnd(window))?;
+        // SAFETY: Show only the test's own HWND on a private desktop.
+        unsafe {
+            let _ = super::ShowWindow(hwnd, super::SW_SHOWNA);
+        }
+        Ok(hwnd)
+    }
+
+    #[test]
+    fn floating_window_follows_its_owner_without_becoming_topmost() -> anyhow::Result<()> {
+        use super::{
+            DestroyWindow, GW_OWNER, GWL_EXSTYLE, GetWindow, IsWindowEnabled, IsWindowVisible,
+            SW_MINIMIZE, SW_RESTORE, SW_SHOWNA, SetActiveWindow, ShowWindow, WINDOW_EX_STYLE,
+            WS_EX_TOPMOST, get_window_long,
+        };
+        use gpui::{Platform, WindowBounds, WindowKind};
+        use std::rc::Rc;
+
+        let _desktop = private_desktop()?;
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, owner, _| {
+                anyhow::ensure!(platform.active_window().is_none());
+                let standalone = open_on_private_desktop(cx, WindowKind::Floating).await?;
+                // SAFETY: Both HWNDs belong to this test thread on a private desktop.
+                unsafe {
+                    anyhow::ensure!(GetWindow(standalone, GW_OWNER).is_err());
+                    let _ = ShowWindow(owner, SW_SHOWNA);
+                    let _ = SetActiveWindow(owner);
+                }
+                let floating = open_on_private_desktop(cx, WindowKind::Floating).await?;
+                let style = WINDOW_EX_STYLE(get_window_long(floating, GWL_EXSTYLE) as u32);
+                anyhow::ensure!(!style.contains(WS_EX_TOPMOST));
+                let (handle, weak) = {
+                    let inner = platform.window_for_test(floating).unwrap();
+                    (inner.handle, Rc::downgrade(&inner))
+                };
+                // SAFETY: All HWNDs are live on this thread until owner destruction.
+                unsafe {
+                    anyhow::ensure!(GetWindow(floating, GW_OWNER).ok() == Some(owner));
+                    anyhow::ensure!(IsWindowEnabled(owner).as_bool());
+                    let _ = SetActiveWindow(floating);
+                    anyhow::ensure!(platform.active_window() == Some(handle));
+                    let _ = SetActiveWindow(owner);
+                    anyhow::ensure!(platform.active_window() == Some(cx.window_handle()));
+                    anyhow::ensure!(platform.window_stack().unwrap()[0] == handle);
+                    let _ = ShowWindow(owner, SW_MINIMIZE);
+                    anyhow::ensure!(!IsWindowVisible(floating).as_bool());
+                    let _ = ShowWindow(owner, SW_RESTORE);
+                    anyhow::ensure!(IsWindowVisible(floating).as_bool());
+                    DestroyWindow(owner)?;
+                }
+                anyhow::ensure!(platform.window_for_test(floating).is_none());
+                anyhow::ensure!(platform.window_for_test(standalone).is_some());
+                cx.foreground_executor().spawn(async {}).await;
+                anyhow::ensure!(weak.upgrade().is_none());
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn closing_a_floating_window_respects_nested_modal_dialogs() -> anyhow::Result<()> {
+        use super::{
+            DestroyWindow, GW_OWNER, GetWindow, IsWindowEnabled, SW_SHOWNA, SetActiveWindow,
+            ShowWindow,
+        };
+        use gpui::{WindowBounds, WindowKind};
+
+        let _desktop = private_desktop()?;
+        inspect_window(WindowBounds::Windowed, None, async move |cx, owner, _| {
+            // SAFETY: The owner belongs to this thread on a private desktop.
+            unsafe {
+                let _ = ShowWindow(owner, SW_SHOWNA);
+                let _ = SetActiveWindow(owner);
+            }
+            let floating = open_on_private_desktop(cx, WindowKind::Floating).await?;
+            let dialog = open_on_private_desktop(cx, WindowKind::Dialog).await?;
+            // SAFETY: Activate the first dialog so it owns the second.
+            unsafe {
+                let _ = SetActiveWindow(dialog);
+            }
+            let nested = open_on_private_desktop(cx, WindowKind::Dialog).await?;
+            // SAFETY: Destroy each test HWND once, on its owning thread.
+            unsafe {
+                anyhow::ensure!(GetWindow(floating, GW_OWNER).ok() == Some(owner));
+                DestroyWindow(floating)?;
+                anyhow::ensure!(!IsWindowEnabled(owner).as_bool());
+                anyhow::ensure!(!IsWindowEnabled(dialog).as_bool());
+                DestroyWindow(nested)?;
+                anyhow::ensure!(IsWindowEnabled(dialog).as_bool());
+                anyhow::ensure!(!IsWindowEnabled(owner).as_bool());
+                DestroyWindow(dialog)?;
+                anyhow::ensure!(IsWindowEnabled(owner).as_bool());
+            }
+            Ok(())
+        })?
+    }
+
     #[test]
     fn app_activation_prefers_the_active_window_or_its_modal_dialog() -> anyhow::Result<()> {
         use super::{IsWindowEnabled, SW_HIDE, SW_SHOWNA, SetActiveWindow, ShowWindow};
-        use gpui::{AppContext, Empty, Platform, WindowBounds, WindowKind, WindowOptions};
+        use gpui::{Platform, WindowBounds, WindowKind};
         use std::rc::Rc;
 
         let _desktop = private_desktop()?;
@@ -3173,26 +3405,13 @@ mod tests {
             async move |cx, hwnd, _| {
                 let owner = platform.window_for_test(hwnd).unwrap();
                 let registry = &owner.resources.registry;
-                let mut open = async |kind| {
-                    let options = WindowOptions {
-                        show: false,
-                        kind,
-                        ..Default::default()
-                    };
-                    let handle = cx.open_window(options, |_, cx| cx.new(|_| Empty)).await?;
-                    let hwnd = handle.update(cx, |_, window, _| window_hwnd(window))?;
-                    // SAFETY: Show only the test's own HWND on a private desktop.
-                    unsafe {
-                        let _ = ShowWindow(hwnd, SW_SHOWNA);
-                    }
-                    Ok::<_, anyhow::Error>(registry.get(hwnd).unwrap())
-                };
                 // SAFETY: The owner belongs to this UI thread on a private desktop.
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_SHOWNA);
                     let _ = SetActiveWindow(hwnd);
                 }
-                let popup_window = open(WindowKind::PopUp).await?;
+                let popup = open_on_private_desktop(cx, WindowKind::PopUp).await?;
+                let popup_window = registry.get(popup).unwrap();
                 let popup = popup_window.handle;
                 anyhow::ensure!(platform.active_window() == Some(owner.handle));
                 let target = |active| {
@@ -3210,7 +3429,8 @@ mod tests {
                     let _ = ShowWindow(hwnd, SW_SHOWNA);
                     let _ = SetActiveWindow(hwnd);
                 }
-                let dialog = open(WindowKind::Dialog).await?.handle;
+                let dialog = open_on_private_desktop(cx, WindowKind::Dialog).await?;
+                let dialog = registry.get(dialog).unwrap().handle;
                 // SAFETY: The live owner was disabled during dialog creation.
                 anyhow::ensure!(!unsafe { IsWindowEnabled(hwnd) }.as_bool());
                 anyhow::ensure!(platform.window_stack() == Some(vec![popup, dialog, owner.handle]));
@@ -3236,7 +3456,6 @@ mod tests {
                 cx.update(|window, _| window.activate_window())?;
                 // SAFETY: Destroy our hidden HWND before the executor handles activation.
                 unsafe {
-                    super::RevokeDragDrop(hwnd)?;
                     super::DestroyWindow(hwnd)?;
                 }
                 cx.foreground_executor().spawn(async {}).await;
@@ -3278,7 +3497,6 @@ mod tests {
                         Some(WPARAM(WA_ACTIVE as usize)),
                         Some(LPARAM(0)),
                     );
-                    super::RevokeDragDrop(hwnd)?;
                     super::DestroyWindow(hwnd)?;
                 }
                 cx.foreground_executor().spawn(async {}).await;
@@ -3292,7 +3510,7 @@ mod tests {
     fn registry_skips_a_window_destroyed_during_dispatch() -> anyhow::Result<()> {
         use gpui::{AppContext, Empty, WindowBounds, WindowOptions};
         use std::rc::Rc;
-        use windows::Win32::{System::Ole::RevokeDragDrop, UI::WindowsAndMessaging::DestroyWindow};
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
         let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
         inspect_window_on(
@@ -3323,7 +3541,6 @@ mod tests {
                         // SAFETY: The middle HWND is live on this thread. DestroyWindow
                         // synchronously re-enters the registry through WM_DESTROY.
                         unsafe {
-                            RevokeDragDrop(middle).unwrap();
                             DestroyWindow(middle).unwrap();
                         }
                     }
@@ -3345,7 +3562,7 @@ mod tests {
         use crate::graphics::WindowGraphics;
         use gpui::{AppContext, Empty, WindowBounds, WindowKind, WindowOptions, WindowParams};
         use std::rc::Rc;
-        use windows::Win32::{System::Ole::RevokeDragDrop, UI::WindowsAndMessaging::DestroyWindow};
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
         let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
         inspect_window_on(
@@ -3379,7 +3596,6 @@ mod tests {
                 let hwnd = window.hwnd;
                 // SAFETY: The newly placed window is live and belongs to this UI thread.
                 unsafe {
-                    RevokeDragDrop(hwnd)?;
                     DestroyWindow(hwnd)?;
                 }
                 anyhow::ensure!(resources.registry.register(&window).is_err());
@@ -3872,6 +4088,49 @@ mod tests {
         for state in restored {
             assert_eq!(state, (false, WindowBounds::Windowed(frame)));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn saved_bounds_follow_a_restore_position_windows_changes_after_maximizing()
+    -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+
+        // Dragging a window to the top of the screen maximizes it while its restore
+        // position is still where the drag left it, above the screen. Windows
+        // corrects that position later, without sending WM_MOVE or WM_SIZE.
+        let (saved, fullscreen, restored, notifications) =
+            inspect_window(WindowBounds::Windowed, None, async |cx, hwnd, _| {
+                update_and_wait(cx, |window| {
+                    let mut dragged = window.bounds();
+                    dragged.origin.y = px(-16.);
+                    window.set_bounds(dragged, None);
+                })
+                .await;
+                maximize(hwnd);
+                let events = observe_bounds(cx, |_| ());
+                let mut placement = super::WINDOWPLACEMENT {
+                    length: std::mem::size_of::<super::WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                // SAFETY: The HWND is live and the placement has the required length.
+                unsafe {
+                    super::GetWindowPlacement(hwnd, &mut placement).unwrap();
+                    placement.rcNormalPosition.top += 128;
+                    placement.rcNormalPosition.bottom += 128;
+                    super::SetWindowPlacement(hwnd, &placement).unwrap();
+                }
+                let notifications = events.update(cx, |events, _| events.len());
+                let saved = save(cx).0;
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                let fullscreen = save(cx).0;
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                restore(hwnd);
+                (saved, fullscreen, save(cx).0.get_bounds(), notifications)
+            })?;
+        assert_eq!(notifications, 0, "the correction must be silent");
+        assert_eq!(saved, WindowBounds::Maximized(restored));
+        assert_eq!(fullscreen, WindowBounds::Fullscreen(restored));
         Ok(())
     }
 
@@ -4459,6 +4718,120 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn maximized_window_stays_maximized_when_launched_from_the_shell() -> anyhow::Result<()> {
+        use gpui::{AppContext, Application, Empty, WindowBounds, WindowOptions};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use std::{os::windows::process::CommandExt, process::Command, rc::Rc};
+        use windows::{
+            Win32::{
+                Foundation::{GENERIC_ALL, HWND},
+                System::StationsAndDesktops::{
+                    CreateDesktopW, DESKTOP_CONTROL_FLAGS, SetThreadDesktop,
+                },
+                UI::WindowsAndMessaging::{
+                    IsWindowVisible, IsZoomed, PostQuitMessage, SW_SHOWNORMAL,
+                },
+            },
+            core::w,
+        };
+
+        const CHILD_ENV: &str = "GPUI_TEST_MAXIMIZED_SHELL_LAUNCH";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            // Only a process's first `ShowWindow` call uses the show command its
+            // launcher supplied, so open the window in a process of its own.
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "the test thread has nothing else to do while the child runs"
+            )]
+            let output = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "window::tests::maximized_window_stays_maximized_when_launched_from_the_shell",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .show_window(SW_SHOWNORMAL.0 as u16)
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "child failed\nstdout:\n{stdout}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return Ok(());
+        }
+
+        // Showing the window activates it. Use a separate desktop so it doesn't
+        // take activation from windows in tests that run at the same time.
+        // SAFETY: This thread has no windows yet, and the desktop handle stays
+        // open until the process exits.
+        unsafe {
+            let desktop = CreateDesktopW(
+                w!("gpui-test-maximized-shell-launch"),
+                None,
+                None,
+                DESKTOP_CONTROL_FLAGS(0),
+                GENERIC_ALL.0,
+                None,
+            )?;
+            SetThreadDesktop(desktop)?;
+        }
+
+        let maximized = Rc::new(Cell::new(None));
+        let headless = Rc::new(Cell::new(false));
+        Application::with_platform(Rc::new(crate::WindowsPlatform::new(false)?)).run({
+            let maximized = maximized.clone();
+            let headless = headless.clone();
+            move |cx| {
+                if cx.graphical_environment().is_none() {
+                    headless.set(true);
+                    cx.quit();
+                    return;
+                }
+                let bounds = Bounds::centered(None, size(px(400.), px(300.)), cx);
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Maximized(bounds)),
+                    ..Default::default()
+                };
+                let hwnd = Rc::new(Cell::new(HWND::default()));
+                let window = cx.open_window(options, {
+                    let hwnd = hwnd.clone();
+                    move |window, cx| {
+                        let RawWindowHandle::Win32(handle) =
+                            HasWindowHandle::window_handle(window).unwrap().as_raw()
+                        else {
+                            unreachable!()
+                        };
+                        hwnd.set(HWND(handle.hwnd.get() as _));
+                        cx.new(|_| Empty)
+                    }
+                });
+                cx.spawn(async move |cx| {
+                    if window.await.is_ok() {
+                        let hwnd = hwnd.get();
+                        // SAFETY: The window stays open until the app quits.
+                        while !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(1))
+                                .await;
+                        }
+                        // SAFETY: As above.
+                        maximized.set(Some(unsafe { IsZoomed(hwnd) }.as_bool()));
+                    }
+                    // SAFETY: This is the test's own UI thread.
+                    unsafe { PostQuitMessage(0) };
+                })
+                .detach();
+            }
+        });
+        if !headless.get() {
+            assert!(maximized.take().expect("window did not open"));
+        }
+        Ok(())
+    }
+
     #[test]
     fn disconnected_monitor_preserves_the_restore_frames_capture_scale() {
         let bounds = Bounds::new(point(px(1200.), px(100.)), size(px(400.), px(300.)));
@@ -4602,7 +4975,7 @@ mod tests {
             (PathBuf::from(r"C:\Users\Public\Documents"), true),
             (PathBuf::from(r"C:\Temp\naïve file.txt"), false),
             (PathBuf::from("C:\\Temp\\bad\0name"), false),
-            (PathBuf::from(r"C:\Temp\after skipped.txt"), false),
+            (PathBuf::from(r"C:\Temp\after skipped 🦀.txt"), false),
         ]);
         let global = drop_files_global(&paths).unwrap();
         let mut names = Vec::new();
@@ -4612,12 +4985,13 @@ mod tests {
             [
                 r"C:\Users\Public\Documents",
                 r"C:\Temp\naïve file.txt",
-                r"C:\Temp\after skipped.txt",
+                r"C:\Temp\after skipped 🦀.txt",
             ]
         );
 
         let only_invalid = FileDragPaths::new([(PathBuf::from("C:\\bad\0name"), false)]);
         assert!(drop_files_global(&only_invalid).is_err());
+        assert!(drop_files_global(&FileDragPaths::default()).is_err());
     }
 
     #[test]

@@ -1027,9 +1027,8 @@ pub(crate) fn frame_sample_is_valid(id: WindowId, start: Instant) -> bool {
 // WindowProfiler are bare begin/end call pairs rather than uses of this
 // guard. A caught unwind between a pair leaves `turn_depth` (and potentially
 // the runnable counter) permanently unbalanced, which silently disables
-// idle boundaries for the rest of the process. Zed aborts on panics so
-// this is latent today, but gpui-as-a-library callers may catch unwinds;
-// route all bracketing through this guard.
+// idle boundaries for the rest of the process. Route all bracketing
+// through this guard.
 pub(crate) struct ForegroundTurnGuard;
 
 impl Drop for ForegroundTurnGuard {
@@ -1762,7 +1761,7 @@ mod tests {
     fn wake_rechecks_native_visibility(cx: &mut crate::TestAppContext) {
         use crate::PlatformWindow as _;
         let handle = cx.add_window(|_, _| crate::Empty);
-        let platform = cx.test_window(handle.into());
+        let platform = cx.platform().expect_window(handle.into());
         platform.on_visibility_change(Box::new(|_| {}));
         platform.simulate_visibility_change(WindowVisibility::Hidden);
         handle

@@ -10,7 +10,7 @@ use parking_lot::{Condvar, Mutex};
 #[cfg(not(target_family = "wasm"))]
 use crate::platform::run_blocking;
 use crate::{
-    PlatformDispatcher, Priority, RunnableVariant, profiler,
+    PlatformDispatcher, Priority, RunnableVariant, ThreadPriority, profiler,
     queue::{PriorityQueueReceiver, PriorityQueueSender},
 };
 
@@ -24,7 +24,7 @@ const MIN_THREADS: usize = 2;
 /// creating thread drains them via [`Self::run_until_idle`], since there is no
 /// platform run loop pumping them.
 ///
-/// Unlike [`TestDispatcher`](crate::TestDispatcher), which runs everything on a
+/// Unlike [`gpui_scheduler::TestScheduler`], which runs everything on a
 /// single thread with a virtual clock, work dispatched through this dispatcher
 /// executes with production concurrency.
 pub struct ThreadedDispatcher {
@@ -217,7 +217,7 @@ impl ThreadedDispatcher {
     ///
     /// Timers that haven't reached their due time yet are *not* waited for:
     /// the dispatcher runs in real time and cannot skip ahead like the
-    /// `TestDispatcher`'s virtual clock, so waiting on a future timer would
+    /// test scheduler's virtual clock, so waiting on a future timer would
     /// block for its full real duration. Tasks sleeping on such timers are
     /// considered idle. Must be called on the thread that created this
     /// dispatcher.
@@ -488,17 +488,14 @@ impl PlatformDispatcher for ThreadedDispatcher {
         self.timers.condvar.notify_one();
     }
 
-    fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
-        // This dispatcher does not need realtime scheduling priority; a plain
-        // thread keeps it portable.
-        thread::Builder::new()
-            .name("ThreadedDispatcherRealtime".to_owned())
-            .spawn(f)
-            .expect("failed to spawn threaded dispatcher realtime thread");
-    }
-
-    fn as_threaded(&self) -> Option<&ThreadedDispatcher> {
-        Some(self)
+    fn spawn_dedicated_thread(
+        &self,
+        name: String,
+        _priority: ThreadPriority,
+        body: Box<dyn FnOnce() + Send>,
+    ) -> anyhow::Result<()> {
+        thread::Builder::new().name(name).spawn(body)?;
+        Ok(())
     }
 }
 
