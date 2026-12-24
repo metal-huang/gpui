@@ -4555,7 +4555,7 @@ mod test {
 
     #[gpui::test]
     fn test_scroll_handler_can_reenter_list_state_and_splice(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         let state = ListState::new(20, crate::ListAlignment::Top, px(400.));
         let events = Rc::new(RefCell::new(Vec::new()));
 
@@ -4581,7 +4581,7 @@ mod test {
             });
         };
 
-        draw(cx);
+        draw(&mut cx);
         cx.simulate_event(ScrollEvent {
             position: point(px(10.), px(10.)),
             delta: ScrollDelta::Pixels(point(px(0.), px(-100.))),
@@ -4598,7 +4598,7 @@ mod test {
         drop(recorded);
 
         // Next scroll after re-rendering sees the spliced count and keeps the handler installed.
-        draw(cx);
+        draw(&mut cx);
         cx.simulate_event(ScrollEvent {
             position: point(px(10.), px(10.)),
             delta: ScrollDelta::Pixels(point(px(0.), px(-200.))),
@@ -4613,7 +4613,7 @@ mod test {
 
     #[gpui::test]
     fn test_scroll_handler_can_replace_itself(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         let state = ListState::new(20, crate::ListAlignment::Top, px(400.));
         let v1_calls = Rc::new(Cell::new(0usize));
         let v2_calls = Rc::new(Cell::new(0usize));
