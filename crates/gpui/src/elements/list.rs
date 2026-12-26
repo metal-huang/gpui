@@ -81,6 +81,7 @@ struct StateInner {
     last_padding: Option<Edges<Pixels>>,
     items: SumTree<ListItem>,
     scroll_anchor: Option<ScrollAnchor>,
+    last_scroll_top: Option<ListOffset>,
     alignment: ListAlignment,
     overdraw: Pixels,
     reset: bool,
@@ -334,6 +335,7 @@ impl ListState {
             last_padding: None,
             items: Self::unmeasured_items(item_count, None),
             scroll_anchor: None,
+            last_scroll_top: None,
             alignment,
             overdraw,
             scroll_handler: None,
@@ -388,6 +390,7 @@ impl ListState {
                 }),
                 (),
             );
+            state.last_scroll_top = None;
         }
         self
     }
@@ -483,6 +486,7 @@ impl ListState {
             new_items
         };
         state.items = new_items;
+        state.last_scroll_top = None;
         state.measuring_behavior.reset();
     }
 
@@ -552,6 +556,7 @@ impl ListState {
                 anchor.position.item_ix = anchor.position.item_ix - old_range.len() + spliced_count;
             }
         }
+        state.last_scroll_top = None;
     }
 
     /// Set a handler that will be called when the list is scrolled.
@@ -862,18 +867,13 @@ impl ListState {
 
     fn scroll(
         &self,
-        scroll_top: &mut ListOffset,
         height: Pixels,
         delta: Pixels,
         current_view: EntityId,
         window: &mut Window,
         cx: &mut App,
     ) {
-        let Some(scroll_dispatch) = self
-            .0
-            .borrow_mut()
-            .prepare_scroll(scroll_top, height, delta)
-        else {
+        let Some(scroll_dispatch) = self.0.borrow_mut().prepare_scroll(height, delta) else {
             return;
         };
 
@@ -949,7 +949,6 @@ impl StateInner {
 
     fn prepare_scroll(
         &mut self,
-        scroll_top: &mut ListOffset,
         height: Pixels,
         delta: Pixels,
     ) -> Option<Option<(ListScrollEvent, ScrollHandler)>> {
@@ -962,21 +961,38 @@ impl StateInner {
         let padding = self.last_padding.unwrap_or_default();
         let scroll_max =
             (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
-        let new_scroll_top = (self.scroll_top(scroll_top) - delta).clamp(px(0.), scroll_max);
-        *scroll_top = self.list_offset_at_y(new_scroll_top);
+        let current_y = match self.last_scroll_top {
+            Some(top) => self.scroll_top(&top),
+            None => match self.scroll_anchor {
+                Some(anchor) => {
+                    if anchor.position.item_ix >= self.items.summary().count {
+                        scroll_max
+                    } else {
+                        self.scroll_top(&anchor.position).min(scroll_max)
+                    }
+                }
+                None => match self.alignment {
+                    ListAlignment::Top => px(0.),
+                    ListAlignment::Bottom => scroll_max,
+                },
+            },
+        };
+        let new_scroll_top = (current_y - delta).clamp(px(0.), scroll_max);
+        let new_offset = self.list_offset_at_y(new_scroll_top);
 
         if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
             self.set_scroll_anchor(None);
         } else {
-            self.set_scroll_anchor(Some(*scroll_top));
+            self.set_scroll_anchor(Some(new_offset));
         }
+        self.last_scroll_top = Some(new_offset);
 
         if delta > px(0.) {
             self.follow_state.stop_following();
         }
 
         let dispatch = self.scroll_handler.take().map(|handler| {
-            let visible_range = Self::visible_range(&self.items, height, scroll_top);
+            let visible_range = Self::visible_range(&self.items, height, &new_offset);
             let event = ListScrollEvent {
                 visible_range,
                 count: self.items.summary().count,
@@ -1048,6 +1064,7 @@ impl StateInner {
     }
 
     fn set_scroll_anchor(&mut self, position: Option<ListOffset>) {
+        self.last_scroll_top = None;
         let Some(position) = position else {
             self.scroll_anchor = None;
             return;
@@ -1483,6 +1500,7 @@ impl StateInner {
 
             self.items = items;
             self.follow_state = follow_state;
+            self.last_scroll_top = Some(layout.scroll_top);
             Ok(layout)
         })
     }
@@ -1663,6 +1681,7 @@ impl Element for List {
             );
 
             state.items = new_items;
+            state.last_scroll_top = None;
             state.measuring_behavior.reset();
         }
 
@@ -1709,12 +1728,10 @@ impl Element for List {
         let list_state = self.state.clone();
         let height = bounds.size.height;
         let viewport_size = bounds.size;
-        let mut scroll_top = prepaint.layout.scroll_top;
         let hitbox_id = prepaint.hitbox.id;
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
                 list_state.scroll(
-                    &mut scroll_top,
                     height,
                     event.delta.pixel_delta(px(20.), viewport_size).y,
                     current_view,
@@ -4686,5 +4703,146 @@ mod test {
             ..ScrollEvent::default()
         });
         assert_eq!(calls.get(), 2);
+    }
+
+    fn dispatch_scroll_without_redraw(cx: &mut VisualTestContext, delta_y: f32) {
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                crate::PlatformInput::Scroll(ScrollEvent {
+                    position: point(px(10.), px(10.)),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(delta_y))),
+                    ..ScrollEvent::default()
+                }),
+                cx,
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn test_scroll_handler_scroll_to_preserved_across_same_frame_scrolls(cx: &mut TestAppContext) {
+        let mut cx = cx.add_empty_window();
+        let state = ListState::new(100, crate::ListAlignment::Top, px(400.)).measure_all();
+        let events = Rc::new(RefCell::new(Vec::new()));
+
+        let state_in_handler = state.clone();
+        let events_in_handler = events.clone();
+        state.set_scroll_handler(move |event, _window, _cx| {
+            let top = state_in_handler.logical_scroll_top();
+            let mut recorded = events_in_handler.borrow_mut();
+            recorded.push((event.visible_range.clone(), top));
+            if recorded.len() == 1 {
+                state_in_handler.scroll_to(list_offset(50, 0.));
+            }
+        });
+
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+            cx.new(|_| TestListView(state.clone())).into_any_element()
+        });
+
+        dispatch_scroll_without_redraw(&mut cx, -20.);
+        assert_eq!(state.logical_scroll_top(), list_offset(50, 0.));
+
+        dispatch_scroll_without_redraw(&mut cx, -20.);
+        assert_eq!(state.logical_scroll_top(), list_offset(51, 0.));
+
+        let recorded = events.borrow();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0], (1..6, list_offset(1, 0.)));
+        assert_eq!(recorded[1], (51..56, list_offset(51, 0.)));
+    }
+
+    #[gpui::test]
+    fn test_scroll_handler_prepend_splice_preserved_across_same_frame_scrolls(
+        cx: &mut TestAppContext,
+    ) {
+        let mut cx = cx.add_empty_window();
+        let state = ListState::new(40, crate::ListAlignment::Top, px(400.)).measure_all();
+        state.scroll_to(list_offset(20, 0.));
+        let events = Rc::new(RefCell::new(Vec::new()));
+
+        let state_in_handler = state.clone();
+        let events_in_handler = events.clone();
+        state.set_scroll_handler(move |event, _window, _cx| {
+            let top = state_in_handler.logical_scroll_top();
+            let mut recorded = events_in_handler.borrow_mut();
+            recorded.push((event.visible_range.clone(), event.count, top));
+            if recorded.len() == 1 {
+                state_in_handler.splice(0..0, 10);
+            }
+        });
+
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+            cx.new(|_| TestListView(state.clone())).into_any_element()
+        });
+
+        dispatch_scroll_without_redraw(&mut cx, -20.);
+        assert_eq!(state.item_count(), 50);
+        assert_eq!(state.logical_scroll_top(), list_offset(31, 0.));
+
+        dispatch_scroll_without_redraw(&mut cx, -20.);
+        assert_eq!(state.logical_scroll_top(), list_offset(32, 0.));
+
+        let recorded = events.borrow();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0], (21..26, 40, list_offset(21, 0.)));
+        assert_eq!(recorded[1], (32..37, 50, list_offset(32, 0.)));
+    }
+
+    #[gpui::test]
+    fn test_scroll_handler_reset_ignores_subsequent_same_frame_scroll(cx: &mut TestAppContext) {
+        let mut cx = cx.add_empty_window();
+        let state = ListState::new(20, crate::ListAlignment::Top, px(400.)).measure_all();
+        let calls = Rc::new(Cell::new(0usize));
+
+        let state_in_handler = state.clone();
+        let calls_in_handler = calls.clone();
+        state.set_scroll_handler(move |_event, _window, _cx| {
+            calls_in_handler.set(calls_in_handler.get() + 1);
+            state_in_handler.reset(5);
+        });
+
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+            cx.new(|_| TestListView(state.clone())).into_any_element()
+        });
+
+        dispatch_scroll_without_redraw(&mut cx, -20.);
+        dispatch_scroll_without_redraw(&mut cx, -20.);
+
+        assert_eq!(calls.get(), 1);
+        assert_eq!(state.item_count(), 5);
+        assert_eq!(state.logical_scroll_top(), list_offset(0, 0.));
+    }
+
+    #[gpui::test]
+    fn test_scroll_handler_scroll_to_end_allows_same_frame_scroll_up(cx: &mut TestAppContext) {
+        let mut cx = cx.add_empty_window();
+        let state = ListState::new(20, crate::ListAlignment::Top, px(400.)).measure_all();
+        let events = Rc::new(RefCell::new(Vec::new()));
+
+        let state_in_handler = state.clone();
+        let events_in_handler = events.clone();
+        state.set_scroll_handler(move |event, _window, _cx| {
+            let top = state_in_handler.logical_scroll_top();
+            let mut recorded = events_in_handler.borrow_mut();
+            recorded.push((event.visible_range.clone(), top));
+            if recorded.len() == 1 {
+                state_in_handler.scroll_to_end();
+            }
+        });
+
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+            cx.new(|_| TestListView(state.clone())).into_any_element()
+        });
+
+        dispatch_scroll_without_redraw(&mut cx, -20.);
+        assert_eq!(state.logical_scroll_top(), list_offset(20, 0.));
+
+        dispatch_scroll_without_redraw(&mut cx, 20.);
+        assert_eq!(state.logical_scroll_top(), list_offset(14, 0.));
+
+        let recorded = events.borrow();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0], (1..6, list_offset(1, 0.)));
+        assert_eq!(recorded[1], (14..19, list_offset(14, 0.)));
     }
 }
