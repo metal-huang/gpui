@@ -947,6 +947,23 @@ impl StateInner {
         scroll_top.item_ix..end
     }
 
+    fn range_has_unknown_height(items: &SumTree<ListItem>, start_ix: usize, end_ix: usize) -> bool {
+        let summary = items.summary();
+        if !summary.has_unknown_height {
+            return false;
+        }
+        let start_ix = start_ix.min(summary.count);
+        let end_ix = end_ix.min(summary.count);
+        if start_ix >= end_ix {
+            return false;
+        }
+        let mut cursor = items.cursor::<ListItemSummary>(());
+        cursor.seek(&Count(start_ix), Bias::Right);
+        cursor
+            .summary::<Count, ListItemSummary>(&Count(end_ix), Bias::Right)
+            .has_unknown_height
+    }
+
     fn suffix_has_unknown_height_from_y(items: &SumTree<ListItem>, y: Pixels) -> bool {
         let summary = items.summary();
         if !summary.has_unknown_height || summary.count == 0 {
@@ -965,28 +982,24 @@ impl StateInner {
         } else {
             return true;
         };
-        let mut cursor = items.cursor::<ListItemSummary>(());
-        cursor.seek(&Count(start_ix), Bias::Right);
-        cursor
-            .summary::<Count, ListItemSummary>(&Count(summary.count), Bias::Right)
-            .has_unknown_height
+        Self::range_has_unknown_height(items, start_ix, summary.count)
     }
 
     fn tail_is_resolved(
         items: &SumTree<ListItem>,
         height: Pixels,
         padding: &Edges<Pixels>,
+        scroll_max: Pixels,
         new_scroll_top: Pixels,
     ) -> bool {
         let summary = items.summary();
         if !summary.has_unknown_height {
             return true;
         }
-        if summary.height + padding.bottom < height {
+        if summary.height + padding.top + padding.bottom < height {
             return false;
         }
-        let tail_top_y = (summary.height + padding.bottom - height).max(px(0.));
-        !Self::suffix_has_unknown_height_from_y(items, tail_top_y.min(new_scroll_top))
+        !Self::suffix_has_unknown_height_from_y(items, scroll_max.min(new_scroll_top))
     }
 
     fn prepare_scroll(
@@ -1004,8 +1017,8 @@ impl StateInner {
         let count = summary.count;
         let padding = self.last_padding.unwrap_or_default();
         let scroll_max = (summary.height + padding.top + padding.bottom - height).max(px(0.));
-        let current_y = match self.last_scroll_top {
-            Some(top) => self.scroll_top(&top),
+        let (current_y, origin_ix) = match self.last_scroll_top {
+            Some(top) => (self.scroll_top(&top), top.item_ix.min(count)),
             None => match self.scroll_anchor {
                 Some(anchor) => {
                     if anchor.pending_end {
@@ -1013,10 +1026,16 @@ impl StateInner {
                     }
                     if anchor.position.item_ix >= count {
                         let prospective_top = (scroll_max - delta).clamp(px(0.), scroll_max);
-                        if !Self::tail_is_resolved(&self.items, height, &padding, prospective_top) {
+                        if !Self::tail_is_resolved(
+                            &self.items,
+                            height,
+                            &padding,
+                            scroll_max,
+                            prospective_top,
+                        ) {
                             return None;
                         }
-                        scroll_max
+                        (scroll_max, count)
                     } else {
                         let mut cursor = self.items.cursor::<ListItemSummary>(());
                         cursor.seek(&Count(anchor.position.item_ix), Bias::Right);
@@ -1044,12 +1063,24 @@ impl StateInner {
                         {
                             return None;
                         }
-                        anchor_y.min(scroll_max)
+                        (anchor_y.min(scroll_max), anchor.position.item_ix)
                     }
                 }
                 None => match self.alignment {
-                    ListAlignment::Top => px(0.),
-                    ListAlignment::Bottom => scroll_max,
+                    ListAlignment::Top => (px(0.), 0),
+                    ListAlignment::Bottom => {
+                        let prospective_top = (scroll_max - delta).clamp(px(0.), scroll_max);
+                        if !Self::tail_is_resolved(
+                            &self.items,
+                            height,
+                            &padding,
+                            scroll_max,
+                            prospective_top,
+                        ) {
+                            return None;
+                        }
+                        (scroll_max, count)
+                    }
                 },
             },
         };
@@ -1060,6 +1091,11 @@ impl StateInner {
             return None;
         }
         let new_offset = self.list_offset_at_y(new_scroll_top);
+        let traversed_start = origin_ix.min(new_offset.item_ix);
+        let traversed_end = origin_ix.max(new_offset.item_ix);
+        if Self::range_has_unknown_height(&self.items, traversed_start, traversed_end) {
+            return None;
+        }
 
         if self.alignment == ListAlignment::Bottom
             && new_scroll_top == scroll_max
@@ -5326,5 +5362,121 @@ mod test {
         assert_eq!(recorded.len(), 2);
         assert_eq!(recorded[0], (1..6, list_offset(1, 0.)));
         assert_eq!(recorded[1], (2..7, list_offset(2, 0.)));
+    }
+
+    #[gpui::test]
+    fn test_bottom_aligned_splice_unmeasured_gap_between_measured_regions_does_not_jump_to_tail(
+        cx: &mut TestAppContext,
+    ) {
+        let mut cx = cx.add_empty_window();
+        let state = ListState::new(20, crate::ListAlignment::Bottom, px(400.));
+        let calls = Rc::new(Cell::new(0usize));
+
+        let state_in_handler = Rc::downgrade(&state.0);
+        let calls_in_handler = calls.clone();
+        state.set_scroll_handler(move |_event, _window, _cx| {
+            let state_in_handler = super::ListState(state_in_handler.upgrade().unwrap());
+            let next = calls_in_handler.get() + 1;
+            calls_in_handler.set(next);
+            if next == 1 {
+                state_in_handler.splice(15..15, 80);
+            }
+        });
+
+        draw_painted_list(&state, [0.; 2], |_| 20., &mut cx);
+
+        dispatch_scroll_without_redraw(&mut cx, 20.);
+        assert_eq!(state.item_count(), 100);
+        assert_eq!(state.logical_scroll_top(), list_offset(14, 0.));
+
+        dispatch_scroll_without_redraw(&mut cx, -20.);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(state.logical_scroll_top(), list_offset(14, 0.));
+
+        let painted = draw_painted_list(&state, [0.; 2], |_| 20., &mut cx);
+        let painted_indices: Vec<_> = painted.into_iter().map(|(ix, _, _)| ix).collect();
+        assert_eq!(painted_indices, vec![14, 15, 16, 17, 18]);
+        assert_eq!(state.logical_scroll_top(), list_offset(14, 0.));
+    }
+
+    #[gpui::test]
+    fn test_bottom_aligned_scroll_across_unmeasured_gap_between_measured_windows_blocked(
+        cx: &mut TestAppContext,
+    ) {
+        let mut cx = cx.add_empty_window();
+        let state = ListState::new(100, crate::ListAlignment::Bottom, px(0.));
+        let calls = Rc::new(Cell::new(0usize));
+
+        // First draw measures only the tail 95..100.
+        draw_painted_list(&state, [0.; 2], |_| 20., &mut cx);
+        // Second draw measures 55..60, leaving an unmeasured gap 60..95.
+        state.scroll_to(list_offset(55, 0.));
+        draw_painted_list(&state, [0.; 2], |_| 20., &mut cx);
+
+        let state_in_handler = Rc::downgrade(&state.0);
+        let calls_in_handler = calls.clone();
+        state.set_scroll_handler(move |_event, _window, _cx| {
+            let state_in_handler = super::ListState(state_in_handler.upgrade().unwrap());
+            let next = calls_in_handler.get() + 1;
+            calls_in_handler.set(next);
+            if next == 1 {
+                state_in_handler.scroll_to(list_offset(59, 0.));
+            }
+        });
+
+        dispatch_scroll_without_redraw(&mut cx, 20.);
+        assert_eq!(state.logical_scroll_top(), list_offset(59, 0.));
+
+        dispatch_scroll_without_redraw(&mut cx, -20.);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(state.logical_scroll_top(), list_offset(59, 0.));
+
+        let painted = draw_painted_list(&state, [0.; 2], |_| 20., &mut cx);
+        let painted_indices: Vec<_> = painted.into_iter().map(|(ix, _, _)| ix).collect();
+        assert_eq!(painted_indices, vec![59, 60, 61, 62, 63]);
+        assert_eq!(state.logical_scroll_top(), list_offset(59, 0.));
+    }
+
+    #[gpui::test]
+    fn test_bottom_aligned_tail_with_top_padding_allows_same_frame_scroll_up_after_scroll_to_end(
+        cx: &mut TestAppContext,
+    ) {
+        for (reverse_delta, expected_offset) in
+            [(5., list_offset(96, 5.)), (10., list_offset(96, 0.))]
+        {
+            let mut cx = cx.add_empty_window();
+            let state = ListState::new(100, crate::ListAlignment::Bottom, px(0.));
+            state.set_follow_mode(FollowMode::Tail);
+            let events = Rc::new(RefCell::new(Vec::new()));
+
+            let state_in_handler = Rc::downgrade(&state.0);
+            let events_in_handler = events.clone();
+            state.set_scroll_handler(move |event, _window, _cx| {
+                let state_in_handler = super::ListState(state_in_handler.upgrade().unwrap());
+                let top = state_in_handler.logical_scroll_top();
+                let mut recorded = events_in_handler.borrow_mut();
+                recorded.push((event.is_following_tail, top));
+                if recorded.len() == 1 {
+                    state_in_handler.scroll_to_end();
+                }
+            });
+
+            draw_painted_list(&state, [30., 0.], |_| 20., &mut cx);
+            assert!(state.0.borrow().items.summary().has_unknown_height);
+            assert!(state.is_following_tail());
+
+            dispatch_scroll_without_redraw(&mut cx, -20.);
+            assert!(state.is_following_tail());
+            assert_eq!(state.logical_scroll_top(), list_offset(100, 0.));
+
+            dispatch_scroll_without_redraw(&mut cx, reverse_delta);
+            assert!(!state.is_following_tail());
+            assert_eq!(state.logical_scroll_top(), expected_offset);
+
+            let recorded = events.borrow();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[0], (true, list_offset(100, 0.)));
+            assert_eq!(recorded[1], (false, expected_offset));
+        }
     }
 }
