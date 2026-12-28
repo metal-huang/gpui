@@ -1017,6 +1017,7 @@ impl StateInner {
         let count = summary.count;
         let padding = self.last_padding.unwrap_or_default();
         let scroll_max = (summary.height + padding.top + padding.bottom - height).max(px(0.));
+        let state_changed = self.last_scroll_top.is_none();
         let (current_y, origin_ix) = match self.last_scroll_top {
             Some(top) => (self.scroll_top(&top), top.item_ix.min(count)),
             None => match self.scroll_anchor {
@@ -1091,8 +1092,12 @@ impl StateInner {
             return None;
         }
         let new_offset = self.list_offset_at_y(new_scroll_top);
+        let new_visible_range = Self::visible_range(&self.items, height, &new_offset);
         let traversed_start = origin_ix.min(new_offset.item_ix);
-        let traversed_end = origin_ix.max(new_offset.item_ix);
+        let mut traversed_end = origin_ix.max(new_offset.item_ix);
+        if state_changed {
+            traversed_end = traversed_end.max(new_visible_range.end);
+        }
         if Self::range_has_unknown_height(&self.items, traversed_start, traversed_end) {
             return None;
         }
@@ -1112,9 +1117,8 @@ impl StateInner {
         }
 
         let dispatch = self.scroll_handler.take().map(|handler| {
-            let visible_range = Self::visible_range(&self.items, height, &new_offset);
             let event = ListScrollEvent {
-                visible_range,
+                visible_range: new_visible_range,
                 count: self.items.summary().count,
                 is_scrolled: self.scroll_anchor.is_some(),
                 is_following_tail: matches!(
@@ -5478,5 +5482,40 @@ mod test {
             assert_eq!(recorded[0], (true, list_offset(100, 0.)));
             assert_eq!(recorded[1], (false, expected_offset));
         }
+    }
+
+    #[gpui::test]
+    fn test_bottom_aligned_splice_unmeasured_gap_within_visible_range_blocks_same_frame_scroll(
+        cx: &mut TestAppContext,
+    ) {
+        let mut cx = cx.add_empty_window();
+        let state = ListState::new(20, crate::ListAlignment::Bottom, px(400.));
+        let events = Rc::new(RefCell::new(Vec::new()));
+
+        let state_in_handler = Rc::downgrade(&state.0);
+        let events_in_handler = events.clone();
+        state.set_scroll_handler(move |event, _window, _cx| {
+            let state_in_handler = super::ListState(state_in_handler.upgrade().unwrap());
+            let mut recorded = events_in_handler.borrow_mut();
+            recorded.push(event.visible_range.clone());
+            if recorded.len() == 1 {
+                state_in_handler.splice(16..16, 80);
+            }
+        });
+
+        draw_painted_list(&state, [0.; 2], |_| 20., &mut cx);
+
+        dispatch_scroll_without_redraw(&mut cx, 20.);
+        assert_eq!(state.item_count(), 100);
+        assert_eq!(state.logical_scroll_top(), list_offset(14, 0.));
+
+        dispatch_scroll_without_redraw(&mut cx, -20.);
+        assert_eq!(*events.borrow(), vec![14..19]);
+        assert_eq!(state.logical_scroll_top(), list_offset(14, 0.));
+
+        let painted = draw_painted_list(&state, [0.; 2], |_| 20., &mut cx);
+        let painted_indices: Vec<_> = painted.into_iter().map(|(ix, _, _)| ix).collect();
+        assert_eq!(painted_indices, vec![14, 15, 16, 17, 18]);
+        assert_eq!(state.logical_scroll_top(), list_offset(14, 0.));
     }
 }
