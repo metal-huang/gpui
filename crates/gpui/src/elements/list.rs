@@ -958,17 +958,39 @@ impl StateInner {
             return None;
         }
 
+        let summary = self.items.summary();
+        let count = summary.count;
         let padding = self.last_padding.unwrap_or_default();
-        let scroll_max =
-            (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
+        let scroll_max = (summary.height + padding.top + padding.bottom - height).max(px(0.));
         let current_y = match self.last_scroll_top {
             Some(top) => self.scroll_top(&top),
             None => match self.scroll_anchor {
                 Some(anchor) => {
-                    if anchor.position.item_ix >= self.items.summary().count {
+                    if matches!(anchor.pending, Some(PendingScroll::Reveal { .. }))
+                        || anchor.pending_end
+                    {
+                        return None;
+                    }
+                    if anchor.position.item_ix >= count {
+                        if summary.has_unknown_height {
+                            return None;
+                        }
                         scroll_max
                     } else {
-                        self.scroll_top(&anchor.position).min(scroll_max)
+                        let mut cursor = self.items.cursor::<ListItemSummary>(());
+                        cursor.seek(&Count(anchor.position.item_ix), Bias::Right);
+                        if cursor.item().is_none_or(|item| item.size_hint().is_none()) {
+                            return None;
+                        }
+                        let anchor_y = cursor.start().height + anchor.position.offset_in_item;
+                        if anchor_y > scroll_max
+                            && cursor
+                                .summary::<Count, ListItemSummary>(&Count(count), Bias::Right)
+                                .has_unknown_height
+                        {
+                            return None;
+                        }
+                        anchor_y.min(scroll_max)
                     }
                 }
                 None => match self.alignment {
@@ -1411,6 +1433,7 @@ impl StateInner {
             );
 
             self.scroll_anchor = scroll_anchor;
+            self.last_scroll_top = None;
 
             // Avoid honoring autoscroll requests from elements other than our children.
             window.take_autoscroll();
@@ -4576,9 +4599,10 @@ mod test {
         let state = ListState::new(20, crate::ListAlignment::Top, px(400.));
         let events = Rc::new(RefCell::new(Vec::new()));
 
-        let state_in_handler = state.clone();
+        let state_in_handler = Rc::downgrade(&state.0);
         let events_in_handler = events.clone();
         state.set_scroll_handler(move |event, _window, _cx| {
+            let state_in_handler = super::ListState(state_in_handler.upgrade().unwrap());
             let count_before = state_in_handler.item_count();
             let top = state_in_handler.logical_scroll_top();
             events_in_handler.borrow_mut().push((
@@ -4635,10 +4659,11 @@ mod test {
         let v1_calls = Rc::new(Cell::new(0usize));
         let v2_calls = Rc::new(Cell::new(0usize));
 
-        let state_in_handler = state.clone();
+        let state_in_handler = Rc::downgrade(&state.0);
         let v1_calls_in_handler = v1_calls.clone();
         let v2_calls_in_handler = v2_calls.clone();
         state.set_scroll_handler(move |_event, _window, _cx| {
+            let state_in_handler = super::ListState(state_in_handler.upgrade().unwrap());
             v1_calls_in_handler.set(v1_calls_in_handler.get() + 1);
             let v2_calls = v2_calls_in_handler.clone();
             state_in_handler.set_scroll_handler(move |_event, _window, _cx| {
@@ -4724,9 +4749,10 @@ mod test {
         let state = ListState::new(100, crate::ListAlignment::Top, px(400.)).measure_all();
         let events = Rc::new(RefCell::new(Vec::new()));
 
-        let state_in_handler = state.clone();
+        let state_in_handler = Rc::downgrade(&state.0);
         let events_in_handler = events.clone();
         state.set_scroll_handler(move |event, _window, _cx| {
+            let state_in_handler = super::ListState(state_in_handler.upgrade().unwrap());
             let top = state_in_handler.logical_scroll_top();
             let mut recorded = events_in_handler.borrow_mut();
             recorded.push((event.visible_range.clone(), top));
@@ -4760,9 +4786,10 @@ mod test {
         state.scroll_to(list_offset(20, 0.));
         let events = Rc::new(RefCell::new(Vec::new()));
 
-        let state_in_handler = state.clone();
+        let state_in_handler = Rc::downgrade(&state.0);
         let events_in_handler = events.clone();
         state.set_scroll_handler(move |event, _window, _cx| {
+            let state_in_handler = super::ListState(state_in_handler.upgrade().unwrap());
             let top = state_in_handler.logical_scroll_top();
             let mut recorded = events_in_handler.borrow_mut();
             recorded.push((event.visible_range.clone(), event.count, top));
@@ -4794,9 +4821,10 @@ mod test {
         let state = ListState::new(20, crate::ListAlignment::Top, px(400.)).measure_all();
         let calls = Rc::new(Cell::new(0usize));
 
-        let state_in_handler = state.clone();
+        let state_in_handler = Rc::downgrade(&state.0);
         let calls_in_handler = calls.clone();
         state.set_scroll_handler(move |_event, _window, _cx| {
+            let state_in_handler = super::ListState(state_in_handler.upgrade().unwrap());
             calls_in_handler.set(calls_in_handler.get() + 1);
             state_in_handler.reset(5);
         });
@@ -4819,9 +4847,10 @@ mod test {
         let state = ListState::new(20, crate::ListAlignment::Top, px(400.)).measure_all();
         let events = Rc::new(RefCell::new(Vec::new()));
 
-        let state_in_handler = state.clone();
+        let state_in_handler = Rc::downgrade(&state.0);
         let events_in_handler = events.clone();
         state.set_scroll_handler(move |event, _window, _cx| {
+            let state_in_handler = super::ListState(state_in_handler.upgrade().unwrap());
             let top = state_in_handler.logical_scroll_top();
             let mut recorded = events_in_handler.borrow_mut();
             recorded.push((event.visible_range.clone(), top));
@@ -4844,5 +4873,235 @@ mod test {
         assert_eq!(recorded.len(), 2);
         assert_eq!(recorded[0], (1..6, list_offset(1, 0.)));
         assert_eq!(recorded[1], (14..19, list_offset(14, 0.)));
+    }
+
+    #[gpui::test]
+    fn test_scroll_handler_unmeasured_scroll_to_not_clamped_by_same_frame_scroll(
+        cx: &mut TestAppContext,
+    ) {
+        let mut cx = cx.add_empty_window();
+        let state = ListState::new(100, crate::ListAlignment::Top, px(400.));
+        let calls = Rc::new(Cell::new(0usize));
+
+        let state_in_handler = Rc::downgrade(&state.0);
+        let calls_in_handler = calls.clone();
+        state.set_scroll_handler(move |_event, _window, _cx| {
+            let state_in_handler = super::ListState(state_in_handler.upgrade().unwrap());
+            let next = calls_in_handler.get() + 1;
+            calls_in_handler.set(next);
+            if next == 1 {
+                state_in_handler.scroll_to(list_offset(50, 0.));
+            }
+        });
+
+        draw_painted_list(&state, [0.; 2], |_| 20., &mut cx);
+
+        dispatch_scroll_without_redraw(&mut cx, -20.);
+        assert_eq!(state.logical_scroll_top(), list_offset(50, 0.));
+
+        dispatch_scroll_without_redraw(&mut cx, -20.);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(state.logical_scroll_top(), list_offset(50, 0.));
+
+        let painted = draw_painted_list(&state, [0.; 2], |_| 20., &mut cx);
+        let painted_indices: Vec<_> = painted.into_iter().map(|(ix, _, _)| ix).collect();
+        assert_eq!(painted_indices, vec![50, 51, 52, 53, 54]);
+        assert_eq!(state.logical_scroll_top(), list_offset(50, 0.));
+    }
+
+    #[gpui::test]
+    fn test_scroll_handler_unmeasured_scroll_to_reveal_preserved_across_same_frame_scroll(
+        cx: &mut TestAppContext,
+    ) {
+        let mut cx = cx.add_empty_window();
+        let state = ListState::new(100, crate::ListAlignment::Top, px(400.));
+        let calls = Rc::new(Cell::new(0usize));
+
+        let state_in_handler = Rc::downgrade(&state.0);
+        let calls_in_handler = calls.clone();
+        state.set_scroll_handler(move |_event, _window, _cx| {
+            let state_in_handler = super::ListState(state_in_handler.upgrade().unwrap());
+            let next = calls_in_handler.get() + 1;
+            calls_in_handler.set(next);
+            if next == 1 {
+                state_in_handler.scroll_to_reveal_item(60);
+            }
+        });
+
+        draw_painted_list(&state, [0.; 2], |_| 20., &mut cx);
+
+        dispatch_scroll_without_redraw(&mut cx, -20.);
+        assert_eq!(state.logical_scroll_top(), list_offset(60, 0.));
+        assert!(matches!(
+            state.0.borrow().scroll_anchor.and_then(|a| a.pending),
+            Some(super::PendingScroll::Reveal { .. })
+        ));
+
+        dispatch_scroll_without_redraw(&mut cx, -20.);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(state.logical_scroll_top(), list_offset(60, 0.));
+        assert!(matches!(
+            state.0.borrow().scroll_anchor.and_then(|a| a.pending),
+            Some(super::PendingScroll::Reveal { .. })
+        ));
+
+        let painted = draw_painted_list(&state, [0.; 2], |_| 20., &mut cx);
+        let painted_indices: Vec<_> = painted.into_iter().map(|(ix, _, _)| ix).collect();
+        assert_eq!(painted_indices, vec![60, 61, 62, 63, 64]);
+        assert_eq!(state.logical_scroll_top(), list_offset(60, 0.));
+    }
+
+    #[gpui::test]
+    fn test_scroll_handler_unmeasured_scroll_to_end_preserved_across_same_frame_scroll(
+        cx: &mut TestAppContext,
+    ) {
+        let mut cx = cx.add_empty_window();
+        let state = ListState::new(100, crate::ListAlignment::Top, px(400.));
+        let calls = Rc::new(Cell::new(0usize));
+
+        let state_in_handler = Rc::downgrade(&state.0);
+        let calls_in_handler = calls.clone();
+        state.set_scroll_handler(move |_event, _window, _cx| {
+            let state_in_handler = super::ListState(state_in_handler.upgrade().unwrap());
+            let next = calls_in_handler.get() + 1;
+            calls_in_handler.set(next);
+            if next == 1 {
+                state_in_handler.scroll_to_end();
+            }
+        });
+
+        draw_painted_list(&state, [0.; 2], |_| 20., &mut cx);
+
+        dispatch_scroll_without_redraw(&mut cx, -20.);
+        assert_eq!(state.logical_scroll_top(), list_offset(100, 0.));
+
+        dispatch_scroll_without_redraw(&mut cx, 20.);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(state.logical_scroll_top(), list_offset(100, 0.));
+
+        let painted = draw_painted_list(&state, [0.; 2], |_| 20., &mut cx);
+        let painted_indices: Vec<_> = painted.into_iter().map(|(ix, _, _)| ix).collect();
+        assert_eq!(painted_indices, vec![95, 96, 97, 98, 99]);
+        assert_eq!(state.logical_scroll_top(), list_offset(95, 0.));
+    }
+
+    #[gpui::test]
+    fn test_scroll_handler_bottom_aligned_unmeasured_jump_preserved_across_same_frame_scroll(
+        cx: &mut TestAppContext,
+    ) {
+        let mut cx = cx.add_empty_window();
+        let state = ListState::new(100, crate::ListAlignment::Bottom, px(400.));
+        let calls = Rc::new(Cell::new(0usize));
+
+        let state_in_handler = Rc::downgrade(&state.0);
+        let calls_in_handler = calls.clone();
+        state.set_scroll_handler(move |_event, _window, _cx| {
+            let state_in_handler = super::ListState(state_in_handler.upgrade().unwrap());
+            let next = calls_in_handler.get() + 1;
+            calls_in_handler.set(next);
+            if next == 1 {
+                state_in_handler.scroll_to(list_offset(20, 0.));
+            }
+        });
+
+        draw_painted_list(&state, [0.; 2], |_| 20., &mut cx);
+
+        dispatch_scroll_without_redraw(&mut cx, 20.);
+        assert_eq!(state.logical_scroll_top(), list_offset(20, 0.));
+
+        dispatch_scroll_without_redraw(&mut cx, -20.);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(state.logical_scroll_top(), list_offset(20, 0.));
+
+        let painted = draw_painted_list(&state, [0.; 2], |_| 20., &mut cx);
+        let painted_indices: Vec<_> = painted.into_iter().map(|(ix, _, _)| ix).collect();
+        assert_eq!(painted_indices, vec![20, 21, 22, 23, 24]);
+        assert_eq!(state.logical_scroll_top(), list_offset(20, 0.));
+    }
+
+    #[gpui::test]
+    fn test_scroll_handler_prepend_splice_in_measured_region_keeps_scrolling_with_unmeasured_tail(
+        cx: &mut TestAppContext,
+    ) {
+        let mut cx = cx.add_empty_window();
+        let state = ListState::new(100, crate::ListAlignment::Top, px(400.));
+        state.scroll_to(list_offset(5, 0.));
+        let events = Rc::new(RefCell::new(Vec::new()));
+
+        let state_in_handler = Rc::downgrade(&state.0);
+        let events_in_handler = events.clone();
+        state.set_scroll_handler(move |event, _window, _cx| {
+            let state_in_handler = super::ListState(state_in_handler.upgrade().unwrap());
+            let top = state_in_handler.logical_scroll_top();
+            let mut recorded = events_in_handler.borrow_mut();
+            recorded.push((event.visible_range.clone(), event.count, top));
+            if recorded.len() == 1 {
+                state_in_handler.splice(0..0, 10);
+            }
+        });
+
+        draw_painted_list(&state, [0.; 2], |_| 20., &mut cx);
+        assert!(state.0.borrow().items.summary().has_unknown_height);
+
+        dispatch_scroll_without_redraw(&mut cx, -20.);
+        assert_eq!(state.item_count(), 110);
+        assert_eq!(state.logical_scroll_top(), list_offset(16, 0.));
+
+        dispatch_scroll_without_redraw(&mut cx, -20.);
+        assert_eq!(state.logical_scroll_top(), list_offset(17, 0.));
+
+        let recorded = events.borrow();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0], (6..11, 100, list_offset(6, 0.)));
+        assert_eq!(recorded[1], (17..22, 110, list_offset(17, 0.)));
+        drop(recorded);
+
+        let painted = draw_painted_list(&state, [0.; 2], |_| 20., &mut cx);
+        let painted_indices: Vec<_> = painted.into_iter().map(|(ix, _, _)| ix).collect();
+        assert_eq!(painted_indices, vec![17, 18, 19, 20, 21]);
+    }
+
+    #[gpui::test]
+    fn test_scroll_event_visible_range_stays_within_item_count(cx: &mut TestAppContext) {
+        let mut cx = cx.add_empty_window();
+
+        // Empty list: 0..0
+        let empty_state = ListState::new(0, crate::ListAlignment::Top, px(100.));
+        let empty_ranges = Rc::new(RefCell::new(Vec::new()));
+        let empty_ranges_in_handler = empty_ranges.clone();
+        empty_state.set_scroll_handler(move |event, _window, _cx| {
+            empty_ranges_in_handler
+                .borrow_mut()
+                .push((event.visible_range.clone(), event.count));
+        });
+        draw_painted_list(&empty_state, [0.; 2], |_| 20., &mut cx);
+        dispatch_scroll_without_redraw(&mut cx, -20.);
+        assert_eq!(*empty_ranges.borrow(), vec![(0..0, 0)]);
+
+        // Short list (3 items = 60px < 100px viewport): 0..3
+        let short_state = ListState::new(3, crate::ListAlignment::Top, px(100.));
+        let short_ranges = Rc::new(RefCell::new(Vec::new()));
+        let short_ranges_in_handler = short_ranges.clone();
+        short_state.set_scroll_handler(move |event, _window, _cx| {
+            short_ranges_in_handler
+                .borrow_mut()
+                .push((event.visible_range.clone(), event.count));
+        });
+        draw_painted_list(&short_state, [0.; 2], |_| 20., &mut cx);
+        dispatch_scroll_without_redraw(&mut cx, -20.);
+        assert_eq!(*short_ranges.borrow(), vec![(0..3, 3)]);
+
+        // Bottom-padded list scrolled all the way to the end: end == count (not count + 1)
+        let padded_state = ListState::new(20, crate::ListAlignment::Top, px(400.)).measure_all();
+        let padded_ranges = Rc::new(RefCell::new(Vec::new()));
+        let padded_ranges_in_handler = padded_ranges.clone();
+        padded_state.set_scroll_handler(move |event, _window, _cx| {
+            padded_ranges_in_handler
+                .borrow_mut()
+                .push((event.visible_range.clone(), event.count));
+        });
+        draw_painted_list(&padded_state, [0., 20.], |_| 20., &mut cx);
+        dispatch_scroll_without_redraw(&mut cx, -400.);
+        assert_eq!(*padded_ranges.borrow(), vec![(16..20, 20)]);
     }
 }
